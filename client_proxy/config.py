@@ -49,4 +49,3 @@ BACKUP_URLS: List[str] = parse_backup_urls(BACKUP_URLS_STR, NODE_ID, PORT)
 # Timeout cho thao tác Đọc (mặc định 2.0s theo PROTOCOL_SPEC.md mục 4) và Ghi
 READ_TIMEOUT: float = float(os.getenv("READ_TIMEOUT", "2.0"))
 WRITE_TIMEOUT: float = float(os.getenv("WRITE_TIMEOUT", "5.0"))
-

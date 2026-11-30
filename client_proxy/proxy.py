@@ -1,6 +1,8 @@
 import os
 import asyncio
+import importlib.util
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional, List, Dict, Any
 from urllib.parse import quote
 
@@ -9,7 +11,17 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Header, Query, Response
 from pydantic import BaseModel
 
-import config as cfg
+try:
+    import config as cfg
+
+    if not hasattr(cfg, "parse_backup_urls"):
+        raise ImportError("Loaded config is not client_proxy/config.py")
+except ImportError:
+    _cfg_path = Path(__file__).resolve().parent / "config.py"
+    _spec = importlib.util.spec_from_file_location("client_proxy_config", _cfg_path)
+    assert _spec is not None and _spec.loader is not None
+    cfg = importlib.util.module_from_spec(_spec)  # type: ignore
+    _spec.loader.exec_module(cfg)  # type: ignore
 
 # =====================================================================
 # BIẾN TOÀN CỤC ĐỒNG BỘ VỚI PHIÊN MẶC ĐỊNH ("default")
@@ -268,7 +280,7 @@ def create_proxy_app(
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI):
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
-        state.client = httpx.AsyncClient(limits=limits)
+        state.client = httpx.AsyncClient(limits=limits, trust_env=False)
         try:
             yield
         finally:
@@ -287,7 +299,7 @@ def create_proxy_app(
         if state.client is not None and not state.client.is_closed:
             return state.client
         limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
-        state.client = httpx.AsyncClient(limits=limits)
+        state.client = httpx.AsyncClient(limits=limits, trust_env=False)
         return state.client
 
     @proxy_app.get("/api/v1/health")

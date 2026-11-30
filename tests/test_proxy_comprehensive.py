@@ -7,15 +7,18 @@ import asyncio
 import tempfile
 import threading
 import unittest
+import importlib.util
+from pathlib import Path
 import httpx
 import uvicorn
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TESTS_DIR)
 PRIMARY_DIR = os.path.join(REPO_ROOT, "primary_node")
+BACKUP_DIR = os.path.join(REPO_ROOT, "backup_node")
 PROXY_DIR = os.path.join(REPO_ROOT, "client_proxy")
 
-for p in (TESTS_DIR, PRIMARY_DIR, PROXY_DIR):
+for p in (TESTS_DIR, PROXY_DIR, PRIMARY_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -26,6 +29,14 @@ def _find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def _load_module_from_path(module_name: str, file_path: str):
+    spec = importlib.util.spec_from_file_location(module_name, file_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 class _ThreadUvicornServer(uvicorn.Server):
@@ -130,7 +141,19 @@ class TestClientProxyComprehensive(unittest.TestCase):
         os.environ["DATA_DIR"] = cls.temp_dir
 
         global main_mod, proxy_mod
+        # Đảm bảo primary_node đứng đầu sys.path khi nạp main của Primary
+        while PRIMARY_DIR in sys.path:
+            sys.path.remove(PRIMARY_DIR)
+        sys.path.insert(0, PRIMARY_DIR)
+        sys.modules.pop("config", None)
+        sys.modules.pop("replication", None)
+        sys.modules.pop("main", None)
         import main as main_mod
+
+        # Nạp proxy của Client Proxy
+        while PROXY_DIR in sys.path:
+            sys.path.remove(PROXY_DIR)
+        sys.path.insert(0, PROXY_DIR)
         import proxy as proxy_mod
 
         cls.b1_app = create_mock_backup_app("backup-1", primary_url=cls.primary_url)
@@ -560,7 +583,98 @@ class TestClientProxyComprehensive(unittest.TestCase):
         self.assertGreater(stats_data["total_reads"], 0)
         self.assertGreater(stats_data["stale_rejections"], 0)
 
+    def test_13_e2e_integration_with_real_sv2_backup_node(self):
+        """
+        Kiểm thử tích hợp End-to-End giữa Primary thật (SV1), BackupNode thật (SV2)
+        và Client Proxy thật (SV3):
+        - BackupNode thật khởi động, catch-up toàn bộ lịch sử từ Primary.
+        - Proxy đọc từ BackupNode thật cả ở trạng thái ALIVE lẫn DEGRADED (dựa trên node_version).
+        - Khi BackupNode thật ở trạng thái CATCHING_UP (trả 503 NODE_CATCHING_UP), Proxy tự động Failover.
+        """
+        backup_node_mod = _load_module_from_path(
+            "sv2_backup_node", os.path.join(BACKUP_DIR, "node.py")
+        )
+        while BACKUP_DIR in sys.path:
+            sys.path.remove(BACKUP_DIR)
+        sys.path.insert(0, BACKUP_DIR)
+        sys.modules["node"] = backup_node_mod
+        sys.modules["config"] = _load_module_from_path(
+            "sv2_backup_config", os.path.join(BACKUP_DIR, "config.py")
+        )
+        backup_main_mod = _load_module_from_path(
+            "sv2_backup_main", os.path.join(BACKUP_DIR, "main.py")
+        )
+
+        real_b_dir = os.path.join(self.temp_dir, "real_backup_sv2")
+        real_b_port = _find_free_port()
+        real_b_url = f"http://127.0.0.1:{real_b_port}"
+
+        real_node = backup_node_mod.BackupNode(
+            node_id="real-backup-sv2",
+            primary_url=self.primary_url,
+            data_dir=real_b_dir,
+            sync_interval=0.5,
+        )
+        real_b_app = backup_main_mod.create_app(real_node)
+        real_b_handle = ServerHandle(real_b_app, "127.0.0.1", real_b_port)
+        real_b_handle.start()
+
+        try:
+            # Chờ BackupNode thật của SV2 catch-up xong với Primary
+            primary_v = httpx.get(f"{self.primary_url}/api/v1/health", timeout=2.0).json()[
+                "current_version"
+            ]
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                bh = httpx.get(f"{real_b_url}/api/v1/health", timeout=1.0).json()
+                if bh["status"] == "ALIVE" and bh["current_version"] >= primary_v:
+                    break
+                time.sleep(0.05)
+
+            # Cấu hình tạm Proxy trỏ vào BackupNode thật của SV2
+            orig_backups = list(self.proxy_app.state.proxy_state.backup_urls)
+            self.proxy_app.state.proxy_state.backup_urls = [real_b_url]
+            try:
+                headers = {"X-Session-ID": "sv2-e2e-session"}
+                r1 = httpx.get(
+                    f"{self.proxy_url}/api/v1/read/isolated_k",
+                    headers=headers,
+                    timeout=2.0,
+                )
+                self.assertEqual(r1.status_code, 200)
+                self.assertEqual(r1.headers.get("X-Proxy-Source"), "backup")
+                self.assertEqual(r1.json()["node_id"], "real-backup-sv2")
+                self.assertEqual(r1.json()["value"], "val_A")
+
+                # Kiểm tra mục 3.3 PROTOCOL_SPEC v4.1: Khi Backup ở trạng thái DEGRADED,
+                # Proxy vẫn đọc và kiểm tra dựa trên node_version
+                real_node.degraded = True
+                r_deg = httpx.get(
+                    f"{self.proxy_url}/api/v1/read/isolated_k",
+                    headers=headers,
+                    timeout=2.0,
+                )
+                self.assertEqual(r_deg.status_code, 200)
+                self.assertEqual(r_deg.headers.get("X-Proxy-Source"), "backup")
+                self.assertEqual(r_deg.json()["node_id"], "real-backup-sv2")
+                real_node.degraded = False
+
+                # Khi Backup thật đang CATCHING_UP (trả 503 NODE_CATCHING_UP), Proxy failover về Primary
+                real_node.is_catching_up = True
+                r_catch = httpx.get(
+                    f"{self.proxy_url}/api/v1/read/isolated_k",
+                    headers=headers,
+                    timeout=2.0,
+                )
+                self.assertEqual(r_catch.status_code, 200)
+                self.assertEqual(r_catch.headers.get("X-Proxy-Source"), "primary")
+                self.assertEqual(r_catch.json()["node_id"], "primary")
+                real_node.is_catching_up = False
+            finally:
+                self.proxy_app.state.proxy_state.backup_urls = orig_backups
+        finally:
+            real_b_handle.stop()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-
