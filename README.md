@@ -40,6 +40,7 @@ A distributed key-value storage cluster that replicates data across multiple sto
     ├── client_proxy/                 # [SV3] Client Proxy / Middleware (Port 8080)
     │   ├── Dockerfile
     │   ├── requirements.txt
+    │   ├── config.py
     │   └── proxy.py
     │
     └── tests/                        # Bộ kiểm thử độc lập
@@ -49,9 +50,10 @@ A distributed key-value storage cluster that replicates data across multiple sto
         ├── cluster_harness.py         # Khởi chạy và dọn dẹp tiến trình cụm
         ├── bench_recovery.py          # Đo thời gian catch-up và độ trễ đọc
         ├── requirements.txt           # Phụ thuộc cho kiểm thử
-        ├── mock_backup.py             # Giả lập Backup theo chuẩn pending/commit (dùng cho test SV1)
-        ├── mock_client.py             # Giả lập Client kiểm thử Primary
-        └── test_primary_comprehensive.py  # Bộ kiểm thử tự động toàn diện cho Primary Node (SV1)
+        ├── mock_backup.py             # Giả lập Backup theo chuẩn pending/commit (dùng cho test SV1 & SV3)
+        ├── mock_client.py             # Giả lập Client kiểm thử Primary & Client Proxy
+        ├── test_primary_comprehensive.py  # Bộ kiểm thử tự động toàn diện cho Primary Node (SV1)
+        └── test_proxy_comprehensive.py    # Bộ kiểm thử tự động toàn diện cho Client Proxy (SV3)
 
 ---
 
@@ -125,9 +127,13 @@ Backup Node cần **Python ≥ 3.10** (code dùng cú pháp kiểu `str | None`)
 
 Sau khi các node báo sẵn sàng, có thể chạy `python tests/mock_client.py` từ terminal thứ tư. Cấu hình Backup khác được liệt kê ở mục 6.
 
-### Cách 4: Chạy Bộ Kiểm thử Tự động Toàn diện của Primary (SV1)
+### Cách 4: Chạy Bộ Kiểm thử Tự động Toàn diện của Primary (SV1) & Client Proxy (SV3)
 
+    # Kiểm thử Primary Coordinator Node (SV1)
     python tests/test_primary_comprehensive.py
+
+    # Kiểm thử Smart Client Proxy, Read-Your-Writes, Monotonic Reads, Failover & Tích hợp SV2 (SV3)
+    python tests/test_proxy_comprehensive.py
 
 ## 5. KIỂM THỬ BACKUP NODE
 
