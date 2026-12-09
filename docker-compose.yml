@@ -34,6 +34,13 @@ services:
       - CATCHUP_DELAY_MS=${CATCHUP_DELAY_MS:-0}
     volumes:
       - backup1_data:/app/data
+    # 200 cả khi CATCHING_UP/DEGRADED: chỉ báo tiến trình còn sống, trạng thái xem ở body
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/api/v1/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     depends_on:
       - primary
     networks:
@@ -52,6 +59,13 @@ services:
       - CATCHUP_DELAY_MS=${CATCHUP_DELAY_MS:-0}
     volumes:
       - backup2_data:/app/data
+    # 200 cả khi CATCHING_UP/DEGRADED: chỉ báo tiến trình còn sống, trạng thái xem ở body
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/api/v1/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     depends_on:
       - primary
     networks:
