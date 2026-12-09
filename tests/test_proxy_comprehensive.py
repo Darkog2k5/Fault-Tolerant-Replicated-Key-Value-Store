@@ -613,7 +613,8 @@ class TestClientProxyComprehensive(unittest.TestCase):
             node_id="real-backup-sv2",
             primary_url=self.primary_url,
             data_dir=real_b_dir,
-            sync_interval=0.5,
+            # Test tự bật/tắt is_catching_up/degraded; anti-entropy chạy giữa chừng sẽ ghi đè cờ
+            sync_interval=60.0,
         )
         real_b_app = backup_main_mod.create_app(real_node)
         real_b_handle = ServerHandle(real_b_app, "127.0.0.1", real_b_port)
@@ -630,6 +631,8 @@ class TestClientProxyComprehensive(unittest.TestCase):
                 if bh["status"] == "ALIVE" and bh["current_version"] >= primary_v:
                     break
                 time.sleep(0.05)
+            else:
+                self.fail(f"Backup SV2 chưa catch-up: health={bh}, last_catchup={real_node.last_catchup}")
 
             # Cấu hình tạm Proxy trỏ vào BackupNode thật của SV2
             orig_backups = list(self.proxy_app.state.proxy_state.backup_urls)

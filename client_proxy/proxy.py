@@ -14,7 +14,8 @@ from pydantic import BaseModel
 try:
     import config as cfg
 
-    if not hasattr(cfg, "parse_backup_urls"):
+    # So đường dẫn file: config của Primary cũng có parse_backup_urls nên hasattr không phân biệt được
+    if Path(cfg.__file__).resolve().parent != Path(__file__).resolve().parent:
         raise ImportError("Loaded config is not client_proxy/config.py")
 except ImportError:
     _cfg_path = Path(__file__).resolve().parent / "config.py"
