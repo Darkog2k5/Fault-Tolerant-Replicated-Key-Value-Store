@@ -49,3 +49,7 @@ BACKUP_URLS: List[str] = parse_backup_urls(BACKUP_URLS_STR, NODE_ID, PORT)
 # Timeout cho thao tác Đọc (mặc định 2.0s theo PROTOCOL_SPEC.md mục 4) và Ghi
 READ_TIMEOUT: float = float(os.getenv("READ_TIMEOUT", "2.0"))
 WRITE_TIMEOUT: float = float(os.getenv("WRITE_TIMEOUT", "5.0"))
+
+# Giới hạn bộ nhớ: số phiên giữ lại (LRU) và số khóa trong local_cache của mỗi phiên
+MAX_SESSIONS: int = max(1, int(os.getenv("MAX_SESSIONS", "10000")))
+MAX_CACHE_ENTRIES: int = max(1, int(os.getenv("MAX_CACHE_ENTRIES", "1000")))

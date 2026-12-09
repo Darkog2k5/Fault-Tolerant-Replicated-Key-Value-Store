@@ -605,6 +605,14 @@ class TestClientProxyComprehensive(unittest.TestCase):
             "sv2_backup_main", os.path.join(BACKUP_DIR, "main.py")
         )
 
+        # Tự ghi khóa cần đọc (không phụ thuộc test_12), trước khi Backup thật khởi động catch-up
+        w = httpx.post(
+            f"{self.primary_url}/api/v1/write",
+            json={"operation": "PUT", "key": "isolated_k", "value": "val_A", "consistency": "SYNC"},
+            timeout=4.0,
+        )
+        self.assertEqual(w.status_code, 200, w.text)
+
         real_b_dir = os.path.join(self.temp_dir, "real_backup_sv2")
         real_b_port = _find_free_port()
         real_b_url = f"http://127.0.0.1:{real_b_port}"
@@ -677,6 +685,60 @@ class TestClientProxyComprehensive(unittest.TestCase):
                 self.proxy_app.state.proxy_state.backup_urls = orig_backups
         finally:
             real_b_handle.stop()
+
+    def test_14_session_lru_and_cache_limits(self):
+        state = self.proxy_app.state.proxy_state
+        orig_max = proxy_mod.cfg.MAX_SESSIONS
+        proxy_mod.cfg.MAX_SESSIONS = 3
+        try:
+            for sid in ("lru-1", "lru-2", "lru-3"):
+                state.get_session(sid)
+            state.get_session("lru-1")  # dùng lại -> lru-2 thành cũ nhất
+            state.get_session("lru-4")
+            self.assertIn("default", state.sessions)
+            self.assertIn("lru-1", state.sessions)
+            self.assertNotIn("lru-2", state.sessions)
+            self.assertLessEqual(len(state.sessions), 3)
+        finally:
+            proxy_mod.cfg.MAX_SESSIONS = orig_max
+
+        session = proxy_mod.SessionState("cache-cap", max_cache_entries=2)
+        for version, key in enumerate(("a", "b", "c"), start=1):
+            session.update_on_write(key, version, version, "PUT")
+        self.assertEqual(list(session.local_cache), ["b", "c"])
+
+    def test_15_write_timeout_is_504_unknown_and_unreachable_is_503(self):
+        state = self.proxy_app.state.proxy_state
+        headers = {"X-Session-ID": "timeout-session"}
+        orig_timeout = state.write_timeout
+        for app in (self.b1_app, self.b2_app):
+            app.state.mock_state.delay_sec = 1.0
+        state.write_timeout = 0.2
+        try:
+            r = httpx.post(
+                f"{self.proxy_url}/api/v1/write",
+                headers=headers,
+                json={"operation": "PUT", "key": "slow_k", "value": 1, "consistency": "SYNC"},
+                timeout=3.0,
+            )
+            self.assertEqual(r.status_code, 504)
+            self.assertEqual(r.json()["detail"]["status"], "WRITE_OUTCOME_UNKNOWN")
+        finally:
+            state.write_timeout = orig_timeout
+            time.sleep(1.5)  # chờ Primary xử lý xong lệnh ghi đang treo
+            self._reset_backup_faults()
+        sess = httpx.get(f"{self.proxy_url}/api/v1/session", headers=headers, timeout=2.0).json()
+        self.assertEqual(sess["last_written_version"], 0)
+
+        state.primary_url = f"http://127.0.0.1:{_find_free_port()}"
+        r = httpx.post(
+            f"{self.proxy_url}/api/v1/write",
+            headers=headers,
+            json={"operation": "PUT", "key": "k", "value": 1, "consistency": "SYNC"},
+            timeout=3.0,
+        )
+        self.assertEqual(r.status_code, 503)
+        self.assertEqual(r.json()["detail"]["reason"], "PRIMARY_UNREACHABLE")
 
 
 if __name__ == "__main__":

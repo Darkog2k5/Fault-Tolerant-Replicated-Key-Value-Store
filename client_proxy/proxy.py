@@ -45,13 +45,22 @@ class SessionState:
         self,
         session_id: str = "default",
         backing_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+        max_cache_entries: int = cfg.MAX_CACHE_ENTRIES,
     ):
         self.session_id: str = session_id
+        self.max_cache_entries: int = max_cache_entries
         self.last_written_version: int = 0
         self.last_read_version: int = 0
         self.local_cache: Dict[str, Dict[str, Any]] = (
             backing_cache if backing_cache is not None else {}
         )
+
+    def _cache_put(self, key: str, item: Dict[str, Any]) -> None:
+        """Ghi vào local_cache, bỏ khóa cũ nhất khi vượt giới hạn (cache chỉ là phương án cuối)."""
+        self.local_cache.pop(key, None)
+        self.local_cache[key] = item
+        while len(self.local_cache) > self.max_cache_entries:
+            del self.local_cache[next(iter(self.local_cache))]
 
     @property
     def required_version(self) -> int:
@@ -69,13 +78,13 @@ class SessionState:
 
         existing = self.local_cache.get(key)
         if existing is None or version >= existing.get("version", 0):
-            self.local_cache[key] = {
+            self._cache_put(key, {
                 "value": None if is_deleted else value,
                 "version": version,
                 "node_version": max(self.required_version, version),
                 "found": not is_deleted,
                 "deleted": is_deleted,
-            }
+            })
 
     def update_on_read(self, key: str, resp_data: Dict[str, Any]) -> None:
         """Cập nhật last_read_version và đồng bộ local_cache khi đọc hợp lệ."""
@@ -90,13 +99,13 @@ class SessionState:
             is_deleted = bool(resp_data.get("deleted", False))
             existing = self.local_cache.get(key)
             if existing is None or key_v >= existing.get("version", 0):
-                self.local_cache[key] = {
+                self._cache_put(key, {
                     "value": None if is_deleted else resp_data.get("value"),
                     "version": key_v,
                     "node_version": max(node_v, key_v),
                     "found": bool(resp_data.get("found", not is_deleted)),
                     "deleted": is_deleted,
-                }
+                })
 
     def reset(self) -> None:
         """Đặt lại trạng thái phiên về ban đầu."""
@@ -180,10 +189,13 @@ class ProxyState:
 
     def get_session(self, session_id: Optional[str] = None) -> SessionState:
         sid = (session_id or "default").strip() or "default"
-        session = self.sessions.get(sid)
+        session = self.sessions.pop(sid, None)
         if session is None:
             session = SessionState(session_id=sid)
-            self.sessions[sid] = session
+        self.sessions[sid] = session  # đưa về cuối: thứ tự dict = LRU
+        # shortcut: phiên bị loại mất RYW/Monotonic (bắt đầu lại từ 0); cần lưu bền nếu số client vượt MAX_SESSIONS
+        while len(self.sessions) > cfg.MAX_SESSIONS:
+            del self.sessions[next(k for k in self.sessions if k != "default")]
         self.sync_from_globals_if_default(session)
         return session
 
@@ -416,7 +428,8 @@ def create_proxy_app(
                 json=payload,
                 timeout=state.write_timeout,
             )
-        except Exception as e:
+        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            # Chưa kết nối được nên chắc chắn Primary chưa nhận lệnh ghi
             state.stats["failed_writes"] += 1
             print(f"[Proxy] [-] Lỗi kết nối tới Primary khi ghi key='{req.key}': {e}")
             raise HTTPException(
@@ -425,6 +438,19 @@ def create_proxy_app(
                     "status": "WRITE_FAILED",
                     "reason": "PRIMARY_UNREACHABLE",
                     "message": f"Không thể kết nối tới Primary Node ({state.primary_url}): {e}",
+                },
+            )
+        except Exception as e:
+            # Đã gửi request nhưng mất phản hồi (timeout...): Primary có thể đã commit.
+            # Không ghi nhận vào phiên vì không biết version; client phải đọc lại để xác minh.
+            state.stats["failed_writes"] += 1
+            print(f"[Proxy] [-] Không rõ kết quả ghi key='{req.key}': {e!r}")
+            raise HTTPException(
+                status_code=504,
+                detail={
+                    "status": "WRITE_OUTCOME_UNKNOWN",
+                    "reason": "PRIMARY_TIMEOUT",
+                    "message": f"Mất phản hồi từ Primary sau khi gửi lệnh ghi, kết quả không xác định: {e!r}",
                 },
             )
 
