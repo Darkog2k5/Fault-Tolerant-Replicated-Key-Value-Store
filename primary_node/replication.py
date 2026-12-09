@@ -113,9 +113,12 @@ async def _send_commit_to_one(
     commit_version: int,
     timeout: float = COMMIT_TIMEOUT,
     retries: int = 3,
+    commit_entry_id: Optional[str] = None,
 ) -> bool:
     """Gửi POST /api/v1/commit tới 1 Backup với cơ chế retry nhẹ."""
-    payload = {"commit_version": commit_version}
+    payload: Dict[str, Any] = {"commit_version": commit_version}
+    if commit_entry_id is not None:
+        payload["commit_entry_id"] = commit_entry_id
     backoff_delays = (0.05, 0.15)
     for attempt in range(retries):
         try:
@@ -169,6 +172,7 @@ async def _async_worker_loop(url: str, queue: asyncio.Queue):
                             payload["version"],
                             timeout=COMMIT_TIMEOUT,
                             retries=3,
+                            commit_entry_id=payload.get("entry_id"),
                         )
 
                 # Nếu Backup đang lỗi và trong queue dồn nhiều bản ghi mới hơn,
@@ -271,7 +275,9 @@ async def _replicate_sync_to_one(
         return False, None, url
 
 
-async def broadcast_commit_async(backup_urls: List[str], commit_version: int):
+async def broadcast_commit_async(
+    backup_urls: List[str], commit_version: int, commit_entry_id: Optional[str] = None
+):
     """
     Gửi ngầm thông báo POST /api/v1/commit {"commit_version": v} tới danh sách Backup
     với cơ chế retry nhẹ.
@@ -282,7 +288,10 @@ async def broadcast_commit_async(backup_urls: List[str], commit_version: int):
     client = _get_shared_client()
     if client is not None:
         tasks = [
-            _send_commit_to_one(client, url, commit_version, timeout=COMMIT_TIMEOUT, retries=3)
+            _send_commit_to_one(
+                client, url, commit_version, timeout=COMMIT_TIMEOUT, retries=3,
+                commit_entry_id=commit_entry_id,
+            )
             for url in backup_urls
         ]
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -291,18 +300,23 @@ async def broadcast_commit_async(backup_urls: List[str], commit_version: int):
     async with httpx.AsyncClient() as temp_client:
         tasks = [
             _send_commit_to_one(
-                temp_client, url, commit_version, timeout=COMMIT_TIMEOUT, retries=3
+                temp_client, url, commit_version, timeout=COMMIT_TIMEOUT, retries=3,
+                commit_entry_id=commit_entry_id,
             )
             for url in backup_urls
         ]
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def schedule_broadcast_commit(backup_urls: List[str], commit_version: int):
+def schedule_broadcast_commit(
+    backup_urls: List[str], commit_version: int, commit_entry_id: Optional[str] = None
+):
     """Đẩy tác vụ gửi /commit vào background task có theo dõi vòng đời."""
     if not backup_urls:
         return
-    task = asyncio.create_task(broadcast_commit_async(backup_urls, commit_version))
+    task = asyncio.create_task(
+        broadcast_commit_async(backup_urls, commit_version, commit_entry_id)
+    )
     _track_bg_task(task)
 
 
@@ -310,6 +324,7 @@ async def _finalize_late_replications(
     pending_tasks: Set[asyncio.Task],
     task_to_url: Dict[asyncio.Task, str],
     commit_version: int,
+    commit_entry_id: Optional[str] = None,
 ):
     """
     Theo dõi các task replicate về đích muộn sau khi QUORUM đã đạt ngưỡng W;
@@ -326,16 +341,20 @@ async def _finalize_late_replications(
             late_ack_urls.append(url)
 
     if late_ack_urls:
-        await broadcast_commit_async(late_ack_urls, commit_version)
+        await broadcast_commit_async(late_ack_urls, commit_version, commit_entry_id)
 
 
-def finalize_late_replications(repl_result: Dict[str, Any], commit_version: int):
+def finalize_late_replications(
+    repl_result: Dict[str, Any], commit_version: int, commit_entry_id: Optional[str] = None
+):
     """Kích hoạt theo dõi ngầm và gửi commit bù cho các node phản hồi muộn sau QUORUM."""
     pending_tasks: Set[asyncio.Task] = repl_result.pop("_pending_tasks", set())
     task_to_url: Dict[asyncio.Task, str] = repl_result.pop("_task_to_url", {})
     if pending_tasks:
         task = asyncio.create_task(
-            _finalize_late_replications(pending_tasks, task_to_url, commit_version)
+            _finalize_late_replications(
+                pending_tasks, task_to_url, commit_version, commit_entry_id
+            )
         )
         _track_bg_task(task)
 
@@ -459,5 +478,6 @@ async def _one_off_send(
             )
             if ok and require_explicit_commit:
                 await _send_commit_to_one(
-                    client, url, payload["version"], timeout=COMMIT_TIMEOUT, retries=3
+                    client, url, payload["version"], timeout=COMMIT_TIMEOUT, retries=3,
+                    commit_entry_id=payload.get("entry_id"),
                 )

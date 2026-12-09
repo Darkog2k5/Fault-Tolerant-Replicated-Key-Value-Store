@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import uuid
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query
@@ -112,20 +113,26 @@ def load_wal_from_disk():
                 continue
             try:
                 entry = _parse_and_validate_wal_line(raw_line, current_version)
-                write_log.append(entry)
-                apply_entry_to_memory(entry)
-                current_version = entry["version"]
-                valid_lines.append(raw_line.rstrip(b"\r") + b"\n")
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as e:
                 if idx == last_non_empty_idx:
                     print(
                         f"[!] Phát hiện dòng cuối WAL bị ghi dở (do docker kill), tự động cắt bỏ: {e}"
                     )
                     need_truncate = True
-                else:
-                    raise RuntimeError(
-                        f"Lỗi hỏng dữ liệu WAL ở dòng {idx + 1} (giữa file): {e}"
-                    )
+                    continue
+                raise RuntimeError(
+                    f"Lỗi hỏng dữ liệu WAL ở dòng {idx + 1} (giữa file): {e}"
+                )
+            # Primary chỉ ghi version liên tục; lỗ hổng không thể do crash gây ra nên không tự cắt.
+            if entry["version"] != current_version + 1:
+                raise RuntimeError(
+                    f"WAL không liên tục ở dòng {idx + 1}: cần version "
+                    f"{current_version + 1}, gặp {entry['version']}"
+                )
+            write_log.append(entry)
+            apply_entry_to_memory(entry)
+            current_version = entry["version"]
+            valid_lines.append(raw_line.rstrip(b"\r") + b"\n")
 
         if need_truncate:
             f.seek(0)
@@ -220,6 +227,14 @@ async def handle_write(req: WriteRequest):
         else:
             commit_ver_in_payload = current_version
 
+        # entry_id định danh từng lần ghi: Backup so commit_entry_id với pending[v]
+        # để loại bản ghi pending của một lần ghi đã bị huỷ (503) cùng version.
+        entry_id = uuid.uuid4().hex
+        if commit_ver_in_payload == assigned_version:
+            commit_entry_id = entry_id
+        else:
+            commit_entry_id = write_log[-1].get("entry_id") if write_log else None
+
         log_entry = {
             "version": assigned_version,
             "commit_version": commit_ver_in_payload,
@@ -227,7 +242,11 @@ async def handle_write(req: WriteRequest):
             "key": req.key,
             "value": req.value if op == "PUT" else None,
             "timestamp": now,
+            "entry_id": entry_id,
         }
+        repl_payload = dict(log_entry)
+        if commit_entry_id is not None:
+            repl_payload["commit_entry_id"] = commit_entry_id
 
         loop = asyncio.get_running_loop()
 
@@ -243,7 +262,7 @@ async def handle_write(req: WriteRequest):
 
             repl_result = await replicate_entry(
                 backup_urls=BACKUP_URLS,
-                payload=log_entry,
+                payload=repl_payload,
                 mode=mode,
                 quorum_w=w_required,
                 poisoned_pending=is_poisoned,
@@ -252,7 +271,7 @@ async def handle_write(req: WriteRequest):
             # Chế độ SYNC và QUORUM: Gửi sang Backup (lưu vào pending) và đợi đủ ACK
             repl_result = await replicate_entry(
                 backup_urls=BACKUP_URLS,
-                payload=log_entry,
+                payload=repl_payload,
                 mode=mode,
                 quorum_w=w_required,
             )
@@ -288,9 +307,9 @@ async def handle_write(req: WriteRequest):
 
             # Gửi ngầm /commit cho các Backup đã ACK và xử lý tiếp các Backup về muộn (QUORUM)
             schedule_broadcast_commit(
-                repl_result.get("replicated_urls", []), current_version
+                repl_result.get("replicated_urls", []), current_version, entry_id
             )
-            finalize_late_replications(repl_result, current_version)
+            finalize_late_replications(repl_result, current_version, entry_id)
 
     return {
         "status": "SUCCESS",
