@@ -409,9 +409,8 @@ async def replicate_entry(
         if len(replicated_nodes) >= required_acks:
             success = True
             break
-        if len(replicated_nodes) + len(pending) < required_acks:
-            success = False
-            break
+        # Không dừng sớm khi đã chắc thất bại: Backup còn lại có thể đã lưu pending[v],
+        # phải đếm đủ ACK (mỗi task tự giới hạn REPLICATE_TIMEOUT) để bật aborted_pending_version.
 
         done, pending = await asyncio.wait(
             pending, return_when=asyncio.FIRST_COMPLETED
