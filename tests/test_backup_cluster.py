@@ -510,3 +510,76 @@ def test_t16_proxy_session_guarantees_over_real_cluster(cluster):
     response = proxy_read("t16-key")
     assert response.headers["X-Proxy-Source"] == "backup"
     assert response.json()["value"] == 7
+
+
+def test_t17_primary_entry_ids_reach_backups_and_match_commits(cluster):
+    """entry_id của Primary tới được WAL mọi Backup; ghi SYNC đồng thời không gây GAP/STALE.
+    Nhánh commit_entry_id khi mất /commit được kiểm ở t19."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def burst(worker):
+        for index in range(8):
+            response = cluster.write(f"t17-{worker}-{index}", index, consistency="SYNC")
+            assert response.status_code == 200, response.text
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(burst, range(4)))
+    target_version = cluster.health("primary")["current_version"]
+    wait_node_version(cluster, ("primary", "backup-1", "backup-2"), target_version)
+
+    primary_ids = [(e["version"], e.get("entry_id")) for e in wal_entries(cluster, "primary")]
+    ids = [entry_id for _, entry_id in primary_ids]
+    assert all(ids) and len(set(ids)) == len(ids)
+    for node in ("backup-1", "backup-2"):
+        assert [(e["version"], e.get("entry_id")) for e in wal_entries(cluster, node)] == primary_ids
+        assert "[GAP]" not in cluster.log(node)
+        assert "kết quả=STALE" not in cluster.log(node)
+
+
+def test_t18_primary_refuses_to_start_on_wal_version_gap(cluster):
+    written = cluster.write("t18-key", "v", consistency="SYNC")
+    assert written.status_code == 200, written.text
+    version = written.json()["version"]
+
+    cluster.stop_primary()
+    gap = {"version": version + 2, "operation": "PUT", "key": "t18-gap", "value": "x", "timestamp": time.time()}
+    with cluster.wal_path("primary").open("a", encoding="utf-8", newline="\n") as wal:
+        wal.write(json.dumps(gap) + "\n")
+    cluster.start_primary()
+    wait_until(
+        lambda: "WAL không liên tục" in cluster.log("primary"),
+        description="Primary từ chối WAL có lỗ hổng version",
+    )
+
+
+def test_t19_lost_commit_is_recovered_through_commit_entry_id(cluster):
+    """backup-1 ACK quá hạn 2 s nên không nhận /commit; lệnh SYNC kế tiếp phải commit pending đó
+    qua commit_version + commit_entry_id (đúng id) mà không rơi vào GAP/catch-up."""
+    pytest.importorskip("psutil")
+    cluster.stop_backup(1)
+    cluster.start_backup(1, SYNC_INTERVAL=120, PENDING_TTL=120)
+    base = cluster.write("t19-base", "base", consistency="SYNC")
+    assert base.status_code == 200, base.text
+    wait_node_version(cluster, ("primary", "backup-1", "backup-2"), base.json()["version"])
+
+    cluster.suspend_backup(1)
+    try:
+        lost = cluster.write("t19-key", "B", consistency="QUORUM", quorum_w=2)
+        assert lost.status_code == 200, lost.text
+        assert "backup-1" not in lost.json()["replicated_nodes"]
+        time.sleep(2.5)  # quá ngân sách 2 s: Primary đã bỏ backup-1, không gửi /commit
+    finally:
+        cluster.resume_backup(1)
+    lost_version = lost.json()["version"]
+    wait_until(
+        lambda: cluster.request("backup-1", "GET", "/api/v1/debug/state").json()["pending"]
+        == [lost_version],
+        description="backup-1 xử lý muộn bản ghi prepare",
+    )
+    assert cluster.health("backup-1")["current_version"] == lost_version - 1
+
+    after = cluster.write("t19-next", "C", consistency="SYNC")
+    assert after.status_code == 200, after.text
+    wait_node_version(cluster, ("primary", "backup-1", "backup-2"), after.json()["version"])
+    assert read_data(cluster, "backup-1", "t19-key")["value"] == "B"
+    assert "[GAP]" not in cluster.log("backup-1")

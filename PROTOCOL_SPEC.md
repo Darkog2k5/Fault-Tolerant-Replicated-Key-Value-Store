@@ -6,8 +6,8 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
 ### Nhật ký cập nhật v4.1
 
 - Bổ sung hành vi NACK, xử lý pending cũ, trạng thái Backup, đồng bộ định kỳ và API debug theo phần Backup đã triển khai.
-- Backup hỗ trợ tuỳ chọn `entry_id` và `commit_entry_id`, nhưng việc Primary gửi các trường này vẫn là **ĐỀ XUẤT (chờ SV1)**; cần SV1/SV3 thống nhất trước khi xem là hợp đồng chung.
-- Các phần đánh dấu **ĐỀ XUẤT** cần SV1/SV3 đồng ý trước khi đưa vào hợp đồng chung. Không thay đổi format request/response hiện có của Primary.
+- Primary gửi `entry_id` (mỗi lần ghi một UUID, lưu trong WAL và trả qua `/catch-up`) và `commit_entry_id` (ID của entry tại `commit_version`) trong `/replicate` và `/commit`. Backup vẫn chấp nhận bản ghi không có ID (WAL cũ).
+- Client Proxy: ghi mất phản hồi sau khi đã gửi trả `504 WRITE_OUTCOME_UNKNOWN`; giới hạn số phiên (`MAX_SESSIONS`, LRU) và số khóa `local_cache` mỗi phiên (`MAX_CACHE_ENTRIES`).
 
 ---
 
@@ -137,7 +137,7 @@ Với Backup, `status` có ngữ nghĩa cụ thể tại mục 3.3. Proxy phải
       "commit_entry_id": "optional-committed-entry-id"
     }
 
-  *(Lưu ý: Với `SYNC`/`QUORUM`, `commit_version` bằng version đã commit liền trước. Với `ASYNC`, Primary đã commit trước khi gửi nên `commit_version == version`. Hai trường ID là tuỳ chọn; xem phần ĐỀ XUẤT bên dưới.)*
+  *(Lưu ý: Với `SYNC`/`QUORUM`, `commit_version` bằng version đã commit liền trước. Với `ASYNC`, Primary đã commit trước khi gửi nên `commit_version == version`. Hai trường ID là tuỳ chọn về mặt cú pháp; Primary luôn gửi, riêng `commit_entry_id` bị bỏ khi entry ở `commit_version` không có ID (WAL cũ hoặc `commit_version = 0`).)*
 * **Quy trình xử lý tại Backup:**
   1. **Bước 1:** Áp dụng tiền tố liên tục trong `pending` đến `min(commit_version, incoming_v - 1)` vào `backup_wal.jsonl` và `storage` trước, đồng thời nâng `current_version`. Khi đến version đích, Backup kiểm tra `PENDING_TTL` và `commit_entry_id` nếu các trường này được gửi.
   2. **Bước 2:** Kiểm tra `incoming_v = entry["version"]` so với `current_version` (đã commit):
@@ -165,7 +165,7 @@ Với Backup, `status` có ngữ nghĩa cụ thể tại mục 3.3. Proxy phải
 
   `reason` hiện có thể là `GAP_NOT_FILLED`, `CATCHING_UP` (đã chạm deadline khi tác vụ catch-up vẫn chạy), hoặc `DIVERGED` (Primary báo version thấp hơn lịch sử đã lưu của Backup). Bản ghi trùng version được ACK nếu Backup chưa bị phân kỳ.
 
-> **ĐỀ XUẤT (chờ SV1):** Primary thêm `entry_id` vào log entries gửi qua `/replicate` và trả từ `/catch-up`; gửi `commit_entry_id` trong `/replicate` và `/commit` để Backup nhận biết pending thuộc đúng lần ghi. Backup đã chấp nhận các trường tuỳ chọn này, nhưng bỏ qua kiểm tra danh tính khi chúng vắng mặt. Cần SV1 đồng ý trước khi Primary phát các trường này.
+> **Định danh lần ghi:** Lệnh SYNC/QUORUM bị 503 không ghi WAL và version được dùng lại, nên Backup có thể giữ `pending[v]` của lần ghi đã huỷ. Khi commit tới `v` qua `/replicate` hoặc `/commit`, Backup so `commit_entry_id` với `entry_id` của `pending[v]`; khác nhau thì bỏ pending đó và catch-up bản chuẩn từ Primary. Thiếu một trong hai ID thì Backup bỏ qua kiểm tra (chỉ còn `PENDING_TTL`).
 
 ### 3.2. Xác nhận Commit — Pha Commit (`POST /api/v1/commit`)
 * **Mục đích:** Ngay sau khi Primary gom đủ ACK và commit thành công một lệnh `SYNC` hoặc `QUORUM`, Primary bắn ngầm thông báo này sang các Backup.
@@ -185,7 +185,7 @@ Với Backup, `status` có ngữ nghĩa cụ thể tại mục 3.3. Proxy phải
       "commit_version": 8
     }
 
-> **ĐỀ XUẤT (chờ SV1):** `commit_entry_id` là trường tuỳ chọn đã được Backup chấp nhận. Primary cần gửi ID khớp với entry ở `commit_version` để phát hiện pending của lần ghi đã bị huỷ.
+> `commit_entry_id` là `entry_id` của entry ở `commit_version` (xem Mục 3.1).
 
 ### 3.3. Đọc dữ liệu từ Backup (`GET /api/v1/read/{key}`)
 * Trả về JSON giống hệt Mục 2.2 (`node_version` chỉ tính các bản ghi đã commit).
@@ -234,6 +234,9 @@ Endpoint này chỉ phục vụ kiểm thử và debug, không thuộc API contr
 ### 4.2. Quy tắc Đảm bảo Nhất quán & Failover
 1. **Theo dõi Phiên (Session Tracking):** Lưu `last_written_version`, `last_read_version` và `local_cache` (hỗ trợ cả Tombstone khi `DELETE`).
 2. **Khi Ghi (`PUT` / `DELETE`):** Gửi lên `POST {PRIMARY_URL}/api/v1/write`. Nếu nhận `200 OK`, cập nhật `last_written_version = max(last_written_version, resp["version"])` và lưu vào `local_cache`. Nếu lỗi (`400` / `503`), giữ nguyên trạng thái phiên và trả lỗi về Client.
+   * `503 PRIMARY_UNREACHABLE`: không kết nối được Primary, lệnh ghi chắc chắn chưa được nhận.
+   * `504 WRITE_OUTCOME_UNKNOWN`: đã gửi nhưng mất phản hồi (quá `WRITE_TIMEOUT`); Primary có thể đã commit. Phiên không ghi nhận version này nên RYW không bao phủ lệnh ghi đó; Client cần đọc lại để xác minh.
+   * Không gửi `X-Session-ID`/`session_id` thì mọi request dùng chung phiên `"default"`. Proxy giữ tối đa `MAX_SESSIONS` phiên (bỏ phiên ít dùng nhất, phiên bị bỏ mất đảm bảo nhất quán và bắt đầu lại từ 0) và `MAX_CACHE_ENTRIES` khóa trong `local_cache` mỗi phiên.
 3. **Khi Đọc (`GET`):**
    * Tính phiên bản tối thiểu cần đạt: `required_version = max(last_written_version, last_read_version)`.
    * Gọi `GET /api/v1/read/{key}` tới các Backup Node theo thứ tự Round-Robin (`timeout = 2.0s`).
