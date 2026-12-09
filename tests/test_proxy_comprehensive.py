@@ -210,6 +210,19 @@ class TestClientProxyComprehensive(unittest.TestCase):
             f"b2={self.b2_app.state.mock_state.current_version})"
         )
 
+    def _ensure_w_keys(self):
+        """Ghi w_key_1..3 (dữ liệu của test_02) thẳng vào Primary nếu chưa có, để test chạy riêng lẻ được."""
+        found = httpx.get(f"{self.primary_url}/api/v1/read/w_key_1", timeout=2.0).json()["found"]
+        if not found:
+            for idx, mode in enumerate(["SYNC", "QUORUM", "ASYNC"], start=1):
+                w = httpx.post(
+                    f"{self.primary_url}/api/v1/write",
+                    json={"operation": "PUT", "key": f"w_key_{idx}", "value": f"val_{mode}", "consistency": mode},
+                    timeout=4.0,
+                )
+                self.assertEqual(w.status_code, 200, w.text)
+        self._wait_backups_reach(3)
+
     def setUp(self):
         self._reset_backup_faults()
         # Đảm bảo primary_url của Proxy luôn trỏ đúng
@@ -262,7 +275,7 @@ class TestClientProxyComprehensive(unittest.TestCase):
         self._wait_backups_reach(3)
 
     def test_03_load_balancing_round_robin_across_backups(self):
-        self._wait_backups_reach(3)
+        self._ensure_w_keys()
         served_nodes = []
         for _ in range(4):
             r = httpx.get(f"{self.proxy_url}/api/v1/read/w_key_1", timeout=2.0)
@@ -388,6 +401,7 @@ class TestClientProxyComprehensive(unittest.TestCase):
         - Lần đọc 2 & 3: Dù không ghi gì, phiên 'reader-only' tuyệt đối không chấp nhận dữ liệu
           từ Backup 2 có node_version = 1 < last_read_version (V).
         """
+        self._ensure_w_keys()
         headers = {"X-Session-ID": "reader-only"}
         httpx.delete(f"{self.proxy_url}/api/v1/session", headers=headers, timeout=2.0)
 
@@ -422,6 +436,7 @@ class TestClientProxyComprehensive(unittest.TestCase):
         1. Backup 1 trả 503 NODE_CATCHING_UP -> Proxy tự chuyển sang Backup 2.
         2. Cả Backup 1 (503 CATCHING_UP) và Backup 2 (503 lỗi đọc) -> Proxy tự chuyển về Primary.
         """
+        self._ensure_w_keys()
         self.b1_app.state.mock_state.is_catching_up = True
 
         for _ in range(2):
@@ -439,6 +454,7 @@ class TestClientProxyComprehensive(unittest.TestCase):
 
     def test_08_failover_on_backup_read_timeout(self):
         """Backup 1 bị treo quá read_timeout -> Proxy tự ngắt và chuyển sang Backup 2."""
+        self._ensure_w_keys()
         self.b1_app.state.mock_state.read_delay_sec = 1.2  # > read_timeout (0.5s)
 
         for _ in range(2):
@@ -575,6 +591,18 @@ class TestClientProxyComprehensive(unittest.TestCase):
         self.assertIn("isolated_k", sa["local_cache"])
         self.assertEqual(sb["last_written_version"], 0)
         self.assertNotIn("isolated_k", sb["local_cache"])
+
+        # Tự tạo 1 lần đọc bị từ chối vì cũ (không dựa vào các test trước): hai Backup tụt về v_a - 1
+        orig_versions = [app.state.mock_state.current_version for app in (self.b1_app, self.b2_app)]
+        for app in (self.b1_app, self.b2_app):
+            app.state.mock_state.current_version = v_a - 1
+        try:
+            r_stale = httpx.get(f"{self.proxy_url}/api/v1/read/isolated_k", headers=h_a, timeout=3.0)
+            self.assertEqual(r_stale.status_code, 200)
+            self.assertEqual(r_stale.headers.get("X-Proxy-Source"), "primary")
+        finally:
+            for app, v in zip((self.b1_app, self.b2_app), orig_versions):
+                app.state.mock_state.current_version = v
 
         stats_resp = httpx.get(f"{self.proxy_url}/api/v1/stats", timeout=2.0)
         self.assertEqual(stats_resp.status_code, 200)

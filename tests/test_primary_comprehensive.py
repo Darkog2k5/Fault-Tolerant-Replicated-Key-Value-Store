@@ -511,6 +511,18 @@ class TestPrimaryNodeComprehensive(unittest.TestCase):
             self.assertNotEqual(e.get("value"), "BAD_ABORTED")
 
     def test_11_wal_recovery_and_utf8_truncation(self):
+        # Tự tạo dữ liệu cần kiểm (khóa phân cấp tiếng Việt + tombstone) để chạy riêng lẻ được
+        seed = [
+            {"operation": "PUT", "key": "users/101/profile", "value": {"name": "Nguyễn Văn Á"}},
+            {"operation": "PUT", "key": "k_sync", "value": "v1"},
+            {"operation": "DELETE", "key": "k_sync"},
+        ]
+        for body in seed:
+            r = httpx.post(
+                f"{self.primary_url}/api/v1/write", json={**body, "consistency": "SYNC"}, timeout=4.0
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+
         health_before = httpx.get(f"{self.primary_url}/api/v1/health", timeout=2.0).json()
         expected_v = health_before["current_version"]
 
