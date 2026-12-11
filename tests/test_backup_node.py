@@ -753,6 +753,33 @@ def test_empty_key_read_is_rejected_like_primary(tmp_path):
             assert response.json() == {"detail": "Key không được để trống"}
 
 
+def test_prev_entry_id_discards_stale_pending_even_during_async_write(tmp_path):
+    """Ngay cả khi gói tiếp theo là ASYNC (commit_version == version), prev_entry_id vẫn chặn Split-Brain."""
+    primary = FakePrimary()
+    with open_client(make_node(tmp_path, primary, pending_ttl=60.0)) as client:
+        start_alive(client, primary)
+        primary.entries = [make_entry(1, value="authoritative-B", entry_id="id-B")]
+        # Backup đang giữ pending[1] bị huỷ (chưa hết TTL)
+        client.post("/api/v1/replicate", json=body(1, 0, "aborted-A", entry_id="id-A"))
+        # Gói v=2 đến ở chế độ ASYNC kèm prev_entry_id="id-B"
+        result = client.post(
+            "/api/v1/replicate",
+            json=body(
+                2,
+                2,
+                "async-v2",
+                key="k2",
+                entry_id="id-2",
+                commit_entry_id="id-2",
+                prev_entry_id="id-B",
+            ),
+        )
+        assert result.status_code == 200
+        assert client.get("/api/v1/read/k").json()["value"] == "authoritative-B"
+        assert client.get("/api/v1/read/k2").json()["value"] == "async-v2"
+        assert primary.catchup_calls == 1
+
+
 def test_concurrent_gap_detections_share_one_catchup_call(tmp_path):
     primary = FakePrimary(delay=0.05)
     with open_client(make_node(tmp_path, primary)) as client:

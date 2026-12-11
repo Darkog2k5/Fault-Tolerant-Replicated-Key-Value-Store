@@ -34,6 +34,12 @@ services:
       - CATCHUP_DELAY_MS=${CATCHUP_DELAY_MS:-0}
     volumes:
       - backup1_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/api/v1/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     depends_on:
       - primary
     networks:
@@ -52,6 +58,12 @@ services:
       - CATCHUP_DELAY_MS=${CATCHUP_DELAY_MS:-0}
     volumes:
       - backup2_data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/api/v1/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
     depends_on:
       - primary
     networks:
@@ -61,7 +73,7 @@ services:
     build: ./client_proxy
     container_name: kv_proxy
     ports:
-      - "8080:8080"
+      - "${PROXY_PORT:-8080}:8080"
     environment:
       - NODE_ID=proxy
       - PORT=8080
@@ -69,6 +81,10 @@ services:
       - BACKUP_URLS=http://backup1:8001,http://backup2:8002
       - READ_TIMEOUT=2.0
       - WRITE_TIMEOUT=5.0
+      - CACHE_MODE=read_through
+      - CACHE_TTL=5.0
+      - CACHE_MAX_SIZE=1000
+      - MAX_SESSIONS=1000
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/api/v1/health', timeout=2)"]
       interval: 5s
@@ -79,6 +95,33 @@ services:
       - primary
       - backup1
       - backup2
+    networks:
+      - kv_net
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: demo_ui/Dockerfile
+    container_name: kv_dashboard
+    ports:
+      - "${DASHBOARD_PORT:-8500}:8500"
+    environment:
+      - PORT=8500
+      - PRIMARY_URL=http://primary:8000
+      - BACKUP_URLS=http://backup1:8001,http://backup2:8002
+      - PROXY_URL=http://proxy:8080
+      - CACHE_TTL=5.0
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8500/api/dashboard/cluster', timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    depends_on:
+      - primary
+      - backup1
+      - backup2
+      - proxy
     networks:
       - kv_net
 

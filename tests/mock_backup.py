@@ -40,12 +40,52 @@ def _apply_to_storage(state: MockBackupState, entry: Dict[str, Any]):
     state.committed_log.append(entry)
 
 
-def _commit_pending_up_to(state: MockBackupState, target_commit_v: int):
-    for ver in sorted(list(state.pending.keys())):
-        if ver <= target_commit_v and ver == state.current_version + 1:
-            entry = state.pending.pop(ver)
-            _apply_to_storage(state, entry)
-            state.current_version = ver
+def _commit_pending_up_to(
+    state: MockBackupState,
+    target_commit_v: int,
+    commit_entry_id: Optional[str] = None,
+    expected_entry_ids: Optional[Dict[int, str]] = None,
+) -> bool:
+    """Xác thực nguyên tử toàn bộ tiền tố pending đến target_commit_v rồi mới commit."""
+    for ver in [v for v in list(state.pending.keys()) if v <= state.current_version]:
+        state.pending.pop(ver, None)
+
+    if target_commit_v <= state.current_version:
+        return True
+
+    prefix = list(range(state.current_version + 1, target_commit_v + 1))
+    for ver in prefix:
+        if ver not in state.pending:
+            return False
+
+    for ver in reversed(prefix):
+        entry = state.pending[ver]
+        expected_id = None
+        if ver == target_commit_v and commit_entry_id is not None:
+            expected_id = commit_entry_id
+        elif expected_entry_ids is not None:
+            expected_id = expected_entry_ids.get(ver)
+        if (
+            expected_id is not None
+            and entry.get("entry_id") is not None
+            and entry["entry_id"] != expected_id
+        ):
+            for bad_v in prefix:
+                state.pending.pop(bad_v, None)
+            return False
+        prev_id = entry.get("prev_entry_id")
+        if prev_id is not None and (ver - 1) in state.pending:
+            prev_entry = state.pending[ver - 1]
+            if prev_entry.get("entry_id") is not None and prev_entry["entry_id"] != prev_id:
+                for bad_v in prefix:
+                    state.pending.pop(bad_v, None)
+                return False
+
+    for ver in prefix:
+        entry = state.pending.pop(ver)
+        _apply_to_storage(state, entry)
+        state.current_version = ver
+    return True
 
 
 def create_mock_backup_app(
@@ -73,16 +113,25 @@ def create_mock_backup_app(
 
         incoming_v = entry["version"]
         commit_v = entry.get("commit_version", 0)
+        commit_entry_id = entry.get("commit_entry_id")
+        prev_entry_id = entry.get("prev_entry_id")
+        expected_ids = {incoming_v - 1: prev_entry_id} if (prev_entry_id and incoming_v > 1) else None
 
         need_catch_up = False
         catch_up_from = 0
 
         async with state.lock:
             state.replicate_order.append(incoming_v)
-            # Bước 1: Áp dụng pending <= commit_version trước khi kiểm tra gap
-            _commit_pending_up_to(state, commit_v)
+            # Bước 1: Áp dụng pending <= min(commit_version, incoming_v - 1) trước khi kiểm tra gap
+            pre_target = min(commit_v, incoming_v - 1)
+            ok_pre = _commit_pending_up_to(
+                state,
+                pre_target,
+                commit_entry_id=commit_entry_id if pre_target == commit_v else None,
+                expected_entry_ids=expected_ids,
+            )
 
-            if incoming_v <= state.current_version:
+            if ok_pre and incoming_v <= state.current_version:
                 print(
                     f"[{state.node_id}] [REPLICATE-DUP] v={incoming_v} <= local={state.current_version}"
                 )
@@ -92,10 +141,10 @@ def create_mock_backup_app(
                     "applied_version": state.current_version,
                 }
 
-            if incoming_v == state.current_version + 1:
+            if ok_pre and incoming_v == state.current_version + 1:
                 state.pending[incoming_v] = entry
                 if commit_v >= incoming_v:
-                    _commit_pending_up_to(state, incoming_v)
+                    _commit_pending_up_to(state, incoming_v, commit_entry_id=entry.get("entry_id"))
                 print(
                     f"[{state.node_id}] [REPLICATE] v={incoming_v} "
                     f"(commit_v={commit_v}, local={state.current_version}) | "
@@ -111,10 +160,10 @@ def create_mock_backup_app(
             missing = [
                 v for v in range(state.current_version + 1, incoming_v) if v not in state.pending
             ]
-            if not missing:
+            if ok_pre and not missing:
                 state.pending[incoming_v] = entry
                 if commit_v >= incoming_v:
-                    _commit_pending_up_to(state, commit_v)
+                    _commit_pending_up_to(state, commit_v, commit_entry_id=commit_entry_id)
                 return {
                     "status": "ACK",
                     "node_id": state.node_id,
@@ -165,8 +214,9 @@ def create_mock_backup_app(
         if state.drop_commit:
             raise HTTPException(status_code=500, detail="Simulated commit failure")
         commit_v = data.get("commit_version", 0)
+        commit_entry_id = data.get("commit_entry_id")
         async with state.lock:
-            _commit_pending_up_to(state, commit_v)
+            _commit_pending_up_to(state, commit_v, commit_entry_id=commit_entry_id)
             local_v = state.current_version
         print(
             f"[{state.node_id}] [COMMIT] Đã áp dụng các bản ghi pending <= v={commit_v} (local={local_v})"

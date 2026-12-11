@@ -111,11 +111,14 @@ async def _send_commit_to_one(
     client: httpx.AsyncClient,
     url: str,
     commit_version: int,
+    commit_entry_id: Optional[str] = None,
     timeout: float = COMMIT_TIMEOUT,
     retries: int = 3,
 ) -> bool:
-    """Gửi POST /api/v1/commit tới 1 Backup với cơ chế retry nhẹ."""
-    payload = {"commit_version": commit_version}
+    """Gửi POST /api/v1/commit tới 1 Backup (kèm commit_entry_id) với cơ chế retry nhẹ."""
+    payload: Dict[str, Any] = {"commit_version": commit_version}
+    if commit_entry_id is not None:
+        payload["commit_entry_id"] = commit_entry_id
     backoff_delays = (0.05, 0.15)
     for attempt in range(retries):
         try:
@@ -133,6 +136,32 @@ async def _send_commit_to_one(
             delay = backoff_delays[min(attempt, len(backoff_delays) - 1)]
             await asyncio.sleep(delay)
     return False
+
+
+def _coalesce_with_poison_protection(
+    latest_item: Any, had_poisoned: bool
+) -> Tuple[Dict[str, Any], bool]:
+    """
+    Khi gộp hàng đợi ASYNC bị dồn ứ, nếu bất kỳ bản ghi nào bị xả trước đó mang cờ
+    require_explicit_commit (poisoned pending sau 503), hạ commit_version của bản ghi
+    mới nhất xuống version - 1 và buộc gửi /commit tường minh sau khi Backup đã catch-up/ghi đè.
+    """
+    if isinstance(latest_item, tuple) and len(latest_item) == 2:
+        latest_payload, latest_explicit = dict(latest_item[0]), bool(latest_item[1])
+    else:
+        latest_payload, latest_explicit = dict(latest_item), False
+
+    if had_poisoned:
+        v = int(latest_payload["version"])
+        lowered_commit = min(int(latest_payload.get("commit_version", v)), v - 1)
+        latest_payload["commit_version"] = lowered_commit
+        if lowered_commit == v - 1 and latest_payload.get("prev_entry_id") is not None:
+            latest_payload["commit_entry_id"] = latest_payload["prev_entry_id"]
+        elif lowered_commit == 0:
+            latest_payload.pop("commit_entry_id", None)
+        latest_explicit = True
+
+    return latest_payload, latest_explicit
 
 
 async def _async_worker_loop(url: str, queue: asyncio.Queue):
@@ -167,19 +196,28 @@ async def _async_worker_loop(url: str, queue: asyncio.Queue):
                             active_client,
                             url,
                             payload["version"],
+                            commit_entry_id=payload.get("entry_id"),
                             timeout=COMMIT_TIMEOUT,
                             retries=3,
                         )
 
                 # Nếu Backup đang lỗi và trong queue dồn nhiều bản ghi mới hơn,
-                # xả các bản ghi trung gian và giữ lại bản mới nhất (Backup sẽ dùng /catch-up).
+                # xả các bản ghi trung gian và giữ lại bản mới nhất (Backup sẽ dùng /catch-up),
+                # đồng thời bảo toàn cờ chống poisoned pending để tuyệt đối không gây Split-Brain.
                 if not ok and not queue.empty():
+                    had_poisoned = bool(require_explicit_commit)
                     latest_item = None
                     while not queue.empty():
-                        latest_item = queue.get_nowait()
+                        next_item = queue.get_nowait()
                         queue.task_done()
+                        if isinstance(next_item, tuple) and len(next_item) == 2 and next_item[1]:
+                            had_poisoned = True
+                        latest_item = next_item
                     if latest_item is not None:
-                        queue.put_nowait(latest_item)
+                        safe_item = _coalesce_with_poison_protection(
+                            latest_item, had_poisoned
+                        )
+                        queue.put_nowait(safe_item)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
@@ -271,10 +309,14 @@ async def _replicate_sync_to_one(
         return False, None, url
 
 
-async def broadcast_commit_async(backup_urls: List[str], commit_version: int):
+async def broadcast_commit_async(
+    backup_urls: List[str],
+    commit_version: int,
+    commit_entry_id: Optional[str] = None,
+):
     """
-    Gửi ngầm thông báo POST /api/v1/commit {"commit_version": v} tới danh sách Backup
-    với cơ chế retry nhẹ.
+    Gửi ngầm thông báo POST /api/v1/commit {"commit_version": v, "commit_entry_id": id}
+    tới danh sách Backup với cơ chế retry nhẹ.
     """
     if not backup_urls:
         return
@@ -282,7 +324,14 @@ async def broadcast_commit_async(backup_urls: List[str], commit_version: int):
     client = _get_shared_client()
     if client is not None:
         tasks = [
-            _send_commit_to_one(client, url, commit_version, timeout=COMMIT_TIMEOUT, retries=3)
+            _send_commit_to_one(
+                client,
+                url,
+                commit_version,
+                commit_entry_id=commit_entry_id,
+                timeout=COMMIT_TIMEOUT,
+                retries=3,
+            )
             for url in backup_urls
         ]
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -291,18 +340,29 @@ async def broadcast_commit_async(backup_urls: List[str], commit_version: int):
     async with httpx.AsyncClient() as temp_client:
         tasks = [
             _send_commit_to_one(
-                temp_client, url, commit_version, timeout=COMMIT_TIMEOUT, retries=3
+                temp_client,
+                url,
+                commit_version,
+                commit_entry_id=commit_entry_id,
+                timeout=COMMIT_TIMEOUT,
+                retries=3,
             )
             for url in backup_urls
         ]
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def schedule_broadcast_commit(backup_urls: List[str], commit_version: int):
+def schedule_broadcast_commit(
+    backup_urls: List[str],
+    commit_version: int,
+    commit_entry_id: Optional[str] = None,
+):
     """Đẩy tác vụ gửi /commit vào background task có theo dõi vòng đời."""
     if not backup_urls:
         return
-    task = asyncio.create_task(broadcast_commit_async(backup_urls, commit_version))
+    task = asyncio.create_task(
+        broadcast_commit_async(backup_urls, commit_version, commit_entry_id)
+    )
     _track_bg_task(task)
 
 
@@ -310,6 +370,7 @@ async def _finalize_late_replications(
     pending_tasks: Set[asyncio.Task],
     task_to_url: Dict[asyncio.Task, str],
     commit_version: int,
+    commit_entry_id: Optional[str] = None,
 ):
     """
     Theo dõi các task replicate về đích muộn sau khi QUORUM đã đạt ngưỡng W;
@@ -326,16 +387,22 @@ async def _finalize_late_replications(
             late_ack_urls.append(url)
 
     if late_ack_urls:
-        await broadcast_commit_async(late_ack_urls, commit_version)
+        await broadcast_commit_async(late_ack_urls, commit_version, commit_entry_id)
 
 
-def finalize_late_replications(repl_result: Dict[str, Any], commit_version: int):
+def finalize_late_replications(
+    repl_result: Dict[str, Any],
+    commit_version: int,
+    commit_entry_id: Optional[str] = None,
+):
     """Kích hoạt theo dõi ngầm và gửi commit bù cho các node phản hồi muộn sau QUORUM."""
     pending_tasks: Set[asyncio.Task] = repl_result.pop("_pending_tasks", set())
     task_to_url: Dict[asyncio.Task, str] = repl_result.pop("_task_to_url", {})
     if pending_tasks:
         task = asyncio.create_task(
-            _finalize_late_replications(pending_tasks, task_to_url, commit_version)
+            _finalize_late_replications(
+                pending_tasks, task_to_url, commit_version, commit_entry_id
+            )
         )
         _track_bg_task(task)
 
@@ -371,13 +438,16 @@ async def replicate_entry(
         for url in backup_urls:
             q = async_queues.get(url)
             if q is not None:
+                had_poisoned = bool(poisoned_pending)
                 if q.full():
                     try:
-                        q.get_nowait()
+                        dropped = q.get_nowait()
                         q.task_done()
+                        if isinstance(dropped, tuple) and len(dropped) == 2 and dropped[1]:
+                            had_poisoned = True
                     except asyncio.QueueEmpty:
                         pass
-                q.put_nowait(item)
+                q.put_nowait(_coalesce_with_poison_protection(item, had_poisoned))
             else:
                 _track_bg_task(asyncio.create_task(_one_off_send(url, payload, poisoned_pending)))
         return {
@@ -460,5 +530,10 @@ async def _one_off_send(
             )
             if ok and require_explicit_commit:
                 await _send_commit_to_one(
-                    client, url, payload["version"], timeout=COMMIT_TIMEOUT, retries=3
+                    client,
+                    url,
+                    payload["version"],
+                    commit_entry_id=payload.get("entry_id"),
+                    timeout=COMMIT_TIMEOUT,
+                    retries=3,
                 )
