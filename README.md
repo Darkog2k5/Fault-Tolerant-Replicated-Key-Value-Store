@@ -13,7 +13,7 @@ A distributed key-value storage cluster that replicates data across multiple sto
 | **Sinh viên 1** | **Primary Coordinator Node & Write Protocol** | `primary_node/` | Tiếp nhận `PUT/DELETE`, cấp phát `version` tăng đơn điệu + `entry_id` duy nhất, quản lý WAL (`primary_wal.jsonl`) qua `run_in_executor`, điều phối nhân bản (`SYNC`, `QUORUM` early-return + late-commit, `ASYNC` FIFO Queue chống poisoned pending) và API Catch-Up. |
 | **Sinh viên 2** | **Backup Replica Nodes & Catch-Up Recovery** | `backup_node/` | Lưu trữ bền vững (`backup_wal.jsonl`, ghi `fsync` qua `run_in_executor`), xác thực nguyên tử toàn bộ tiền tố `pending` theo chuỗi `entry_id`/`prev_entry_id`, phát hiện gap/phân kỳ (`DIVERGED`), tự động Catch-Up sau crash và đồng bộ chống entropy định kỳ. |
 | **Sinh viên 3** | **Smart Client Middleware (Fig. 3-10) & Proxy** | `client_proxy/` | Thư viện client-side `SmartKVClient` / `AsyncSmartKVClient` (`smart_client.py`) và HTTP Sidecar (`proxy.py`): đảm bảo **Read-Your-Writes** & **Monotonic Reads**, **Local Read-Through Cache** (TTL + LRU + Tombstone, không giả mạo `node_version`) và tự động Failover. |
-| **Demo & Test** | **Dashboard Trực quan & Bộ Kiểm thử E2E** | `demo_ui/`, `tests/` | Web Dashboard (cổng `8500`) nhúng trực tiếp `AsyncSmartKVClient` để trình diễn so sánh Raw Read vs Smart Client; bộ 97 test đơn vị + tích hợp 4 tiến trình thật (`test_e2e_full_cluster.py`) và benchmark phục hồi. |
+| **Demo & Test** | **Dashboard Trực quan & Bộ Kiểm thử E2E** | `demo_ui/`, `tests/` | Web Dashboard (cổng `8500`) nhúng trực tiếp `AsyncSmartKVClient` để trình diễn so sánh Raw Read vs Smart Client; bộ 110 test đơn vị + tích hợp 4 tiến trình thật (`test_e2e_full_cluster.py`) và benchmark phục hồi. |
 
 ---
 
@@ -59,6 +59,7 @@ Fault-Tolerant-Replicated-Key-Value-Store/
     ├── test_backup_node.py
     ├── test_backup_cluster.py
     ├── test_proxy_comprehensive.py
+    ├── test_demo_dashboard.py
     ├── test_e2e_full_cluster.py  # Kiểm thử E2E 4 tiến trình thật (không mock)
     ├── bench_recovery.py         # Benchmark phục hồi & độ trễ đọc
     ├── mock_backup.py
@@ -122,7 +123,7 @@ Yêu cầu **Python ≥ 3.10**.
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r tests/requirements.txt
 
-# Chạy toàn bộ 97 bài test (Unit + Mock + Cụm 3 node + E2E 4 tiến trình thật)
+# Chạy toàn bộ 110 bài test (Unit + Mock + Cụm 3 node + E2E 4 tiến trình thật)
 .\.venv\Scripts\python.exe -m pytest tests -v
 
 # Chỉ chạy bộ E2E 4 tiến trình thật (không mock)
@@ -141,10 +142,10 @@ Mở 5 terminal PowerShell tại thư mục gốc repo:
 $env:NODE_ID="primary"; $env:PORT="8000"; $env:REPLICAS="http://127.0.0.1:8001,http://127.0.0.1:8002"; $env:DATA_DIR="data/primary"; .\.venv\Scripts\python.exe primary_node/main.py
 
 # Terminal 2: Backup 1
-$env:NODE_ID="backup-1"; $env:PORT="8001"; $env:PRIMARY_URL="http://127.0.0.1:8000"; $env:DATA_DIR="data/backup-1"; .\.venv\Scripts\python.exe backup_node/main.py
+$env:NODE_ID="backup-1"; $env:PORT="8001"; $env:PRIMARY_URL="http://127.0.0.1:8000"; $env:DATA_DIR="data/backup-1"; $env:ENABLE_FAULT_INJECTION="1"; .\.venv\Scripts\python.exe backup_node/main.py
 
 # Terminal 3: Backup 2
-$env:NODE_ID="backup-2"; $env:PORT="8002"; $env:PRIMARY_URL="http://127.0.0.1:8000"; $env:DATA_DIR="data/backup-2"; .\.venv\Scripts\python.exe backup_node/main.py
+$env:NODE_ID="backup-2"; $env:PORT="8002"; $env:PRIMARY_URL="http://127.0.0.1:8000"; $env:DATA_DIR="data/backup-2"; $env:ENABLE_FAULT_INJECTION="1"; .\.venv\Scripts\python.exe backup_node/main.py
 
 # Terminal 4: Client Proxy
 $env:PORT="8080"; $env:PRIMARY_URL="http://127.0.0.1:8000"; $env:BACKUP_URLS="http://127.0.0.1:8001,http://127.0.0.1:8002"; .\.venv\Scripts\python.exe client_proxy/proxy.py
@@ -160,5 +161,5 @@ $env:PORT="8500"; $env:PRIMARY_URL="http://127.0.0.1:8000"; $env:BACKUP_URLS="ht
 | Thành phần | Biến môi trường | Mặc định | Mô tả |
 | :--- | :--- | :--- | :--- |
 | **Primary** | `DEFAULT_QUORUM_W`, `REPLICATE_TIMEOUT`, `MAX_ASYNC_QUEUE_SIZE` | `2`, `2.0s`, `1000` | Ngưỡng Quorum mặc định, timeout đợi ACK, giới hạn queue ASYNC. |
-| **Backup** | `CATCHUP_HTTP_TIMEOUT`, `REPLICATE_CATCHUP_DEADLINE`, `SYNC_INTERVAL`, `CATCHUP_DELAY_MS`, `PENDING_TTL` | `5.0s`, `1.5s`, `5.0s`, `0ms`, `3.0s` | Timeout catch-up, chu kỳ anti-entropy và độ trễ mô phỏng catch-up. |
+| **Backup** | `CATCHUP_HTTP_TIMEOUT`, `REPLICATE_CATCHUP_DEADLINE`, `SYNC_INTERVAL`, `CATCHUP_DELAY_MS`, `PENDING_TTL`, `ENABLE_FAULT_INJECTION` | `5.0s`, `1.5s`, `5.0s`, `0ms`, `3.0s`, `0` | Timeout catch-up, chu kỳ anti-entropy, độ trễ mô phỏng catch-up, và bật API tiêm lỗi (`1` khi demo/kiểm thử; `docker-compose.yml` đã bật sẵn). |
 | **Proxy / SV3** | `READ_TIMEOUT`, `WRITE_TIMEOUT`, `CACHE_MODE`, `CACHE_TTL`, `CACHE_MAX_SIZE`, `MAX_SESSIONS` | `2.0s`, `5.0s`, `read_through`, `5.0s`, `1000`, `1000` | Timeout failover, chế độ read-through cache, TTL & giới hạn LRU. |
