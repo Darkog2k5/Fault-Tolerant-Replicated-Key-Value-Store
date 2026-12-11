@@ -17,7 +17,6 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote
 
 import httpx
 import uvicorn
@@ -223,7 +222,7 @@ async def dashboard_write(req: OpWriteRequest):
 async def dashboard_read(req: OpReadRequest):
     """Đọc qua SmartKVClient và (nếu chọn) đối chiếu song song với Raw Direct Read."""
     assert smart_kv is not None and admin_http is not None
-    encoded = quote(req.key, safe="/")
+    encoded = sc.encode_key(req.key)
 
     raw_result: Optional[Dict[str, Any]] = None
     if req.raw_target:
@@ -329,6 +328,8 @@ async def _clear_faults() -> None:
     """Gỡ mọi lỗi đang tiêm; bỏ qua Backup đang chết (khởi động lại là hết lỗi)."""
     assert admin_http is not None
     clean = {"replicate_delay_ms": 0, "read_delay_ms": 0, "fail_replicate": False, "fail_read": False}
+    if smart_kv is not None:
+        smart_kv._down_until.clear()  # kịch bản sau bắt đầu với mọi Backup được coi là khoẻ
     for url in BACKUP_URLS:
         try:
             await admin_http.post(f"{url}/api/v1/debug/faults", json=clean)
@@ -363,8 +364,9 @@ async def _run_scenario(scenario: str) -> Dict[str, Any]:
     if scenario == "ryw":
         # Demo 1: Read-Your-Writes dưới độ trễ ASYNC
         await _inject_fault(b1_url, {"fail_replicate": True})
-        await _inject_fault(b2_url, {"replicate_delay_ms": 2500})
-        steps.append({"step": "1. Tiêm lag 2500ms trên Backup 2 & tạm chặn replicate Backup 1"})
+        # Dưới REPLICATE_TIMEOUT 2s: hàng đợi ASYNC thoát kịp, lệnh SYNC của demo kế tiếp không bị 503
+        await _inject_fault(b2_url, {"replicate_delay_ms": 1500})
+        steps.append({"step": "1. Tiêm lag 1500ms trên Backup 2 & tạm chặn replicate Backup 1"})
 
         key = f"demo_ryw_{int(time.time())}"
         val = f"fresh_{int(time.time()) % 10000}"
@@ -458,21 +460,23 @@ async def _run_scenario(scenario: str) -> Dict[str, Any]:
 
     if scenario == "failover":
         # Demo 4: Failover & Catch-Up Recovery
-        await _inject_fault(b1_url, {"fail_replicate": True, "fail_read": True})
+        # 1800ms > read_timeout 1.0s của Dashboard: đúng tình huống "server times out" trong đề
+        await _inject_fault(b1_url, {"fail_replicate": True, "read_delay_ms": 1800})
         key = f"demo_ha_{int(time.time())}"
         w = await smart_kv.put(key, "survived_b1_failure", consistency="QUORUM", quorum_w=2)
+        smart_kv._down_until.clear()
         smart_kv._rr_index = 0  # thử Backup 1 (đang lỗi) trước để lần nào cũng thấy failover
         d_ha, m_ha = await smart_kv.get_with_meta(key, bypass_cache=True)
         b1_before = (await admin_http.get(f"{b1_url}/api/v1/health")).json()
 
-        await _inject_fault(b1_url, {"fail_replicate": False, "fail_read": False})
+        await _inject_fault(b1_url, {"fail_replicate": False, "read_delay_ms": 0})
         cu = (await admin_http.post(f"{b1_url}/api/v1/debug/catchup")).json()
         b1_after = (await admin_http.get(f"{b1_url}/api/v1/read/{key}")).json()
 
-        steps.append({"step": f"1. Giả lập Backup 1 lỗi -> Ghi QUORUM(W=2) vẫn 200 OK (v={w['version']})"})
+        steps.append({"step": f"1. Giả lập Backup 1 treo (đọc quá timeout, không nhận bản ghi) -> Ghi QUORUM(W=2) vẫn 200 OK (v={w['version']})"})
         steps.append(
             {
-                "step": "2. SmartClient đọc với Failover tự động",
+                "step": "2. SmartClient đọc: Backup 1 timeout -> tự động Failover",
                 "node": m_ha.node,
                 "failover_count": m_ha.failover_count,
                 "value": d_ha["value"],

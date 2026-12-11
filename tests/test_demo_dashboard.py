@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -18,7 +19,7 @@ def dashboard():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     module.BACKUP_URLS = ["http://b1", "http://b2"]
-    module.smart_kv = object()
+    module.smart_kv = SimpleNamespace(_down_until={"http://b1": float("inf")})
     return module
 
 
@@ -39,6 +40,7 @@ def test_failed_demo_clears_faults_left_on_the_live_backup(dashboard):
     with pytest.raises(HTTPException) as error:
         asyncio.run(run())
     assert error.value.status_code == 503
+    assert dashboard.smart_kv._down_until == {}
     assert faults_on_b1 == {
         "replicate_delay_ms": 0, "read_delay_ms": 0, "fail_replicate": False, "fail_read": False
     }
