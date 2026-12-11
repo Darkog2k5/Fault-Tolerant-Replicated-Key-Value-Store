@@ -476,7 +476,10 @@ def test_t16_proxy_session_guarantees_over_real_cluster(cluster):
         return response.json()["version"]
 
     def proxy_read(key):
-        response = cluster.request("proxy", "GET", f"/api/v1/read/{key}", headers=session)
+        # bypass_cache: test này kiểm đường đọc qua Backup, không phải local_cache của Proxy.
+        response = cluster.request(
+            "proxy", "GET", f"/api/v1/read/{key}", headers=session, params={"bypass_cache": "true"}
+        )
         assert response.status_code == 200, response.text
         return response
 

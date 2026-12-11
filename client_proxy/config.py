@@ -2,6 +2,9 @@ import os
 from typing import List, Set
 from urllib.parse import urlparse
 
+# Dấu nhận diện để tránh nạp nhầm primary_node/config.py khi chạy chung pytest
+IS_CLIENT_PROXY_CONFIG = True
+
 NODE_ID = os.getenv("NODE_ID", "proxy")
 PORT = int(os.getenv("PORT", "8080"))
 
@@ -50,6 +53,10 @@ BACKUP_URLS: List[str] = parse_backup_urls(BACKUP_URLS_STR, NODE_ID, PORT)
 READ_TIMEOUT: float = float(os.getenv("READ_TIMEOUT", "2.0"))
 WRITE_TIMEOUT: float = float(os.getenv("WRITE_TIMEOUT", "5.0"))
 
-# Giới hạn bộ nhớ: số phiên giữ lại (LRU) và số khóa trong local_cache của mỗi phiên
-MAX_SESSIONS: int = max(1, int(os.getenv("MAX_SESSIONS", "10000")))
-MAX_CACHE_ENTRIES: int = max(1, int(os.getenv("MAX_CACHE_ENTRIES", "1000")))
+# Cấu hình Local Read Cache & giới hạn Session (chống rò rỉ bộ nhớ & dữ liệu cũ)
+CACHE_MODE: str = os.getenv("CACHE_MODE", "read_through").strip().lower()
+if CACHE_MODE not in ("read_through", "fallback"):
+    CACHE_MODE = "read_through"
+CACHE_TTL: float = max(0.0, float(os.getenv("CACHE_TTL", "5.0")))
+CACHE_MAX_SIZE: int = max(1, int(os.getenv("CACHE_MAX_SIZE", "1000")))
+MAX_SESSIONS: int = max(1, int(os.getenv("MAX_SESSIONS", "1000")))

@@ -85,7 +85,11 @@ class Cluster:
         return self._client.request(method, f"{self._url(node)}{path}", **kwargs)
 
     def _spawn(
-        self, node: str, directory: str, extra_env: dict[str, str], script: str = "main.py"
+        self,
+        node: str,
+        directory: str,
+        extra_env: dict[str, str],
+        entry_script: str = "main.py",
     ) -> None:
         self._stop(node)
         port = self.ports[node]
@@ -98,7 +102,17 @@ class Cluster:
         env["no_proxy"] = "127.0.0.1,localhost"
         if node == "primary":
             env["DEFAULT_QUORUM_W"] = "2"
-        elif node.startswith("backup-"):
+        elif node == "proxy":
+            env.update(
+                {
+                    "READ_TIMEOUT": "2.0",
+                    "WRITE_TIMEOUT": "5.0",
+                    "CACHE_MODE": "read_through",
+                    "CACHE_TTL": "5.0",
+                    "CACHE_MAX_SIZE": "1000",
+                }
+            )
+        else:
             env.update(
                 {
                     "CATCHUP_HTTP_TIMEOUT": "5.0",
@@ -119,20 +133,25 @@ class Cluster:
                 "PYTHONUNBUFFERED": "1",
             }
         )
-        backup_urls = ",".join(self._url(backup) for backup in ("backup-1", "backup-2"))
         if node == "primary":
-            env["REPLICAS"] = backup_urls
+            replicas = ",".join(
+                self._url(backup) for backup in ("backup-1", "backup-2")
+            )
+            env["REPLICAS"] = replicas
+        elif node == "proxy":
+            env["PRIMARY_URL"] = self._url("primary")
+            env["BACKUP_URLS"] = ",".join(
+                self._url(backup) for backup in ("backup-1", "backup-2")
+            )
         else:
             env["PRIMARY_URL"] = self._url("primary")
-        if node == "proxy":
-            env["BACKUP_URLS"] = backup_urls
 
         log_path = self.log_dir / f"{node}.log"
         handle = log_path.open("a", encoding="utf-8", errors="replace", buffering=1)
         try:
             started_at = time.perf_counter()
             process = subprocess.Popen(
-                [sys.executable, script],
+                [sys.executable, entry_script],
                 cwd=REPO_ROOT / directory,
                 env=env,
                 stdout=handle,
@@ -163,6 +182,27 @@ class Cluster:
         """Dừng cứng Backup và chờ tiến trình kết thúc."""
         self._stop(self._backup_name(i))
 
+    def start_proxy(self, **env: Any) -> float:
+        """Khởi động tiến trình Client Proxy thật (SV3) trỏ vào cụm hiện tại."""
+        self._spawn(
+            "proxy",
+            "client_proxy",
+            {key: str(value) for key, value in env.items()},
+            entry_script="proxy.py",
+        )
+        return self._started_at["proxy"]
+
+    def stop_proxy(self) -> None:
+        """Dừng tiến trình Client Proxy."""
+        self._stop("proxy")
+
+    def set_backup_faults(self, i: int | str, **faults: Any) -> dict[str, Any]:
+        """Cấu hình tiêm lỗi động trên Backup thật qua /api/v1/debug/faults."""
+        node = self._backup_name(i)
+        resp = self.request(node, "POST", "/api/v1/debug/faults", json=faults)
+        resp.raise_for_status()
+        return resp.json()
+
     def suspend_backup(self, i: int | str) -> None:
         """Tạm dừng Backup nhưng giữ nguyên tiến trình và trạng thái trong RAM."""
         try:
@@ -191,16 +231,6 @@ class Cluster:
             for target in self._process_tree(process.pid):
                 target.resume()
         self._suspended.discard(node)
-
-    def start_proxy(self, **env: Any) -> None:
-        """Khởi động Client Proxy (SV3) trỏ tới Primary và hai Backup của cụm."""
-        self._spawn(
-            "proxy", "client_proxy", {k: str(v) for k, v in env.items()}, script="proxy.py"
-        )
-
-    def stop_proxy(self) -> None:
-        """Dừng cứng Client Proxy."""
-        self._stop("proxy")
 
     @staticmethod
     def _process_tree(pid: int) -> list[Any]:

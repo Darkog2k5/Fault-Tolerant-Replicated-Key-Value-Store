@@ -1,13 +1,16 @@
-# CLUSTER API PROTOCOL SPECIFICATION (v4.1)
+# CLUSTER API PROTOCOL SPECIFICATION (v4.2 — Finalized)
 ## Track C: Fault-Tolerant Replicated Key-Value Store
 
-Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao thức truyền thông chuẩn hoá giữa 3 thành phần: **Primary Coordinator Node (SV1)**, **Backup Replica Nodes (SV2)** và **Smart Client Proxy (SV3)**.
+Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao thức truyền thông **đã chốt thống nhất** giữa cả 3 thành phần: **Primary Coordinator Node (SV1)**, **Backup Replica Nodes (SV2)** và **Smart Client Middleware / Proxy (SV3)**.
 
-### Nhật ký cập nhật v4.1
+### Nhật ký cập nhật v4.2 (Finalized)
 
-- Bổ sung hành vi NACK, xử lý pending cũ, trạng thái Backup, đồng bộ định kỳ và API debug theo phần Backup đã triển khai.
-- Primary gửi `entry_id` (mỗi lần ghi một UUID, lưu trong WAL và trả qua `/catch-up`) và `commit_entry_id` (ID của entry tại `commit_version`) trong `/replicate` và `/commit`. Backup vẫn chấp nhận bản ghi không có ID (WAL cũ).
-- Client Proxy: ghi mất phản hồi sau khi đã gửi trả `504 WRITE_OUTCOME_UNKNOWN`; giới hạn số phiên (`MAX_SESSIONS`, LRU) và số khóa `local_cache` mỗi phiên (`MAX_CACHE_ENTRIES`).
+- **Chính thức hóa `entry_id`, `commit_entry_id` và `prev_entry_id`** trên toàn bộ cụm (gỡ bỏ hoàn toàn trạng thái *ĐỀ XUẤT* của v4.1):
+  - Primary (SV1) sinh `entry_id` duy nhất cho mỗi bản ghi ghi vào `primary_wal.jsonl`, truyền `entry_id`, `commit_entry_id`, `prev_entry_id` trong `/api/v1/replicate`, trả `entry_id` trong `/api/v1/catch-up` và gửi `commit_entry_id` trong `/api/v1/commit`.
+  - Backup (SV2) xác thực nguyên tử toàn bộ tiền tố `pending[current_version + 1 .. target]` (đầy đủ liên tục + TTL + chuỗi `entry_id`/`prev_entry_id`) trước khi commit, và đẩy toàn bộ thao tác `fsync` xuống `run_in_executor` để không chặn `asyncio` event loop.
+  - Primary sửa lỗi xả hàng đợi `ASYNC` và luôn đánh dấu `aborted_pending_version` trên mọi lệnh `SYNC`/`QUORUM` thất bại `503` (kể cả khi fail-fast với `acks == 1`).
+- **Chuẩn hóa SV3 theo Fig. 3-10:** Tách lớp thư viện client-side `SmartKVClient` / `AsyncSmartKVClient` (`client_proxy/smart_client.py`) và để `client_proxy/proxy.py` làm HTTP Gateway bọc ngoài; hoàn thiện **Read-Through Local Cache** có TTL, giới hạn LRU, và bất biến **không giả mạo `node_version`** cho dữ liệu cũ.
+- **Bổ sung endpoint debug tiêm lỗi có kiểm soát** (`/api/v1/debug/faults`, `/api/v1/debug/catchup`, `/api/v1/debug/state`) phục vụ kiểm thử E2E đa tiến trình và Demo Dashboard (cổng `8500`).
 
 ---
 
@@ -18,31 +21,36 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
 | **Primary Node** | Điều phối & Ghi (SV1) | `primary` | `8000` | `http://primary:8000` | `http://localhost:8000` |
 | **Backup Node 1** | Bản sao dự phòng 1 (SV2) | `backup-1` | `8001` | `http://backup1:8001` | `http://localhost:8001` |
 | **Backup Node 2** | Bản sao dự phòng 2 (SV2) | `backup-2` | `8002` | `http://backup2:8002` | `http://localhost:8002` |
-| **Client Proxy** | Middleware Client (SV3) | `proxy` | `8080` | `http://proxy:8080` | `http://localhost:8080` |
+| **Client Proxy** | HTTP Sidecar bọc `SmartKVClient` (SV3) | `proxy` | `8080` | `http://proxy:8080` | `http://localhost:8080` |
+| **Demo Dashboard** | Giao diện Demo trực quan (tùy chọn) | `dashboard` | `8500` | `http://dashboard:8500` | `http://localhost:8500` |
 
 ---
 
 ## 2. API CỦA PRIMARY COORDINATOR NODE (SINH VIÊN 1)
 
 ### 2.1. Ghi dữ liệu (`POST /api/v1/write`)
-* **Mục đích:** Tiếp nhận yêu cầu `PUT` hoặc `DELETE`, cấp phát `version` tăng đơn điệu và điều phối nhân bản theo 3 chế độ (`SYNC`, `QUORUM`, `ASYNC`).
+* **Mục đích:** Tiếp nhận yêu cầu `PUT` hoặc `DELETE`, cấp phát `version` tăng đơn điệu toàn cục + `entry_id` duy nhất và điều phối nhân bản theo 3 chế độ (`SYNC`, `QUORUM`, `ASYNC`).
 * **Request Body (JSON):**
 
     {
       "operation": "PUT",           // Bắt buộc: "PUT" hoặc "DELETE"
       "key": "user_101",            // Bắt buộc: Khóa dữ liệu (không rỗng)
-      "value": "Nguyen Van A",      // Bắt buộc nếu là PUT (hỗ trợ chuỗi/số/bool/JSON), để null nếu là DELETE
+      "value": "Nguyen Van A",      // Bắt buộc nếu là PUT (hỗ trợ chuỗi/số/bool/JSON), null nếu DELETE
       "consistency": "QUORUM",      // Tuỳ chọn: "SYNC" (mặc định), "ASYNC", hoặc "QUORUM"
       "quorum_w": 2                 // Tuỳ chọn: Số node tối thiểu cần ACK khi chạy QUORUM (1 <= W <= N, mặc định W=2)
     }
 
-* **Lưu ý bảo vệ Split-Brain (`503 -> ASYNC`):** Nếu một lệnh `SYNC`/`QUORUM` ở phiên bản `v` thất bại (`503`) sau khi đã có Backup kịp lưu `pending[v]` và ngay sau đó Client ghi `ASYNC` ở phiên bản `v`, Primary sẽ gửi `commit_version = v - 1` kèm `POST /api/v1/commit {"commit_version": v}` theo sau để Backup ghi đè bản ghi cũ thay vì commit nhầm dữ liệu đã huỷ.
+* **Cơ chế chống Split-Brain đa lớp:**
+  1. Mọi bản ghi đều có `entry_id` duy nhất lưu bền vững trong `primary_wal.jsonl`.
+  2. Mọi lệnh `SYNC`/`QUORUM` thất bại `503` (bất kể `actual_acks == 1` hay `> 1`) đều đặt `aborted_pending_version = assigned_version`. Nếu lệnh kế tiếp ở cùng version là `ASYNC`, Primary hạ `commit_version = current_version` và yêu cầu worker gửi tường minh `POST /api/v1/commit {"commit_version": v, "commit_entry_id": entry_id}`.
+  3. Khi gộp/xả hàng đợi `ASYNC` bị ứ đọng, cờ bảo vệ `poisoned_pending` luôn được bảo toàn cho bản ghi mới nhất; đồng thời mỗi gói `/replicate` mang kèm `prev_entry_id` và `commit_entry_id` để Backup xác thực chuỗi danh tính tuyệt đối.
 
 * **Response Thành công (`200 OK`):**
 
     {
       "status": "SUCCESS",
       "version": 12,
+      "entry_id": "primary-12-a1b2c3d4e5f6",
       "key": "user_101",
       "operation": "PUT",
       "value": "Nguyen Van A",
@@ -65,9 +73,9 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
       }
     }
 
-### 2.2. Đọc dữ liệu (`GET /api/v1/read/{key}`)
-* **Dùng chung một cấu trúc JSON trả về cho cả Primary (SV1) và Backup (SV2).** (Primary hỗ trợ cả khóa phân cấp dạng `users/101/profile` thông qua `{key:path}`).
-* **Hỗ trợ Tombstone (Bia mộ):** Khi một `key` bị `DELETE` ở phiên bản `v`, hệ thống lưu dấu `{"value": null, "version": v, "deleted": true}` thay vì xóa trắng khỏi bộ nhớ.
+### 2.2. Đọc dữ liệu (`GET /api/v1/read/{key:path}`)
+* **Dùng chung cấu trúc JSON trả về cho cả Primary (SV1) và Backup (SV2).** Hỗ trợ khóa phân cấp dạng `orgs/ptit/users/101`.
+* **Hỗ trợ Tombstone (Bia mộ):** Khi một `key` bị `DELETE` ở phiên bản `v`, hệ thống lưu `{"value": null, "version": v, "deleted": true}`.
 * **Response (`200 OK`):**
 
     {
@@ -81,7 +89,7 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
     }
 
 ### 2.3. Phục hồi dữ liệu sau sự cố (`GET /api/v1/catch-up?from_version={v}`)
-* **Mục đích:** Dành cho Backup gọi khi khởi động lại hoặc khi phát hiện bị khuyết version (gap). Trả về danh sách các bản ghi **đã commit** có `version > from_version`.
+* **Mục đích:** Dành cho Backup gọi khi khởi động lại hoặc khi phát hiện khuyết version (gap) / không khớp `entry_id`. Trả về danh sách các bản ghi **đã commit** có `version > from_version`.
 * **Response (`200 OK`):**
 
     {
@@ -94,7 +102,8 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
           "operation": "PUT",
           "key": "user_101",
           "value": "Nguyen Van A",
-          "timestamp": 1728800010.0
+          "timestamp": 1728800010.0,
+          "entry_id": "primary-11-9f8e7d6c5b4a"
         },
         {
           "version": 12,
@@ -102,7 +111,8 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
           "operation": "DELETE",
           "key": "temp_key",
           "value": null,
-          "timestamp": 1728800020.0
+          "timestamp": 1728800020.0,
+          "entry_id": "primary-12-a1b2c3d4e5f6"
         }
       ]
     }
@@ -117,7 +127,7 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
       "current_version": 12
     }
 
-Với Backup, `status` có ngữ nghĩa cụ thể tại mục 3.3. Proxy phải dựa vào `node_version` để kiểm tra Read-Your-Writes và Monotonic Reads; `status` không thay thế phép so phiên bản.
+*(Primary còn trả kèm `backups` và mở thêm `GET /api/v1/debug/state` phục vụ kiểm thử / Demo Dashboard.)*
 
 ---
 
@@ -133,20 +143,25 @@ Với Backup, `status` có ngữ nghĩa cụ thể tại mục 3.3. Proxy phải
       "key": "user_101",
       "value": "Nguyen Van A",
       "timestamp": 1728800020.0,
-      "entry_id": "optional-primary-entry-id",
-      "commit_entry_id": "optional-committed-entry-id"
+      "entry_id": "primary-8-112233445566",
+      "commit_entry_id": "primary-7-aabbccddeeff",
+      "prev_entry_id": "primary-7-aabbccddeeff"
     }
 
-  *(Lưu ý: Với `SYNC`/`QUORUM`, `commit_version` bằng version đã commit liền trước. Với `ASYNC`, Primary đã commit trước khi gửi nên `commit_version == version`. Hai trường ID là tuỳ chọn về mặt cú pháp; Primary luôn gửi, riêng `commit_entry_id` bị bỏ khi entry ở `commit_version` không có ID (WAL cũ hoặc `commit_version = 0`).)*
-* **Quy trình xử lý tại Backup:**
-  1. **Bước 1:** Áp dụng tiền tố liên tục trong `pending` đến `min(commit_version, incoming_v - 1)` vào `backup_wal.jsonl` và `storage` trước, đồng thời nâng `current_version`. Khi đến version đích, Backup kiểm tra `PENDING_TTL` và `commit_entry_id` nếu các trường này được gửi.
-  2. **Bước 2:** Kiểm tra `incoming_v = entry["version"]` so với `current_version` (đã commit):
-     * `incoming_v <= current_version`: Bản ghi trùng lặp -> Bỏ qua và trả `ACK`.
-     * `incoming_v == current_version + 1`: Đặt vào `pending[incoming_v]` (ghi đè nếu có bản `pending` cũ bị huỷ của lần 503 trước). Nếu `commit_version >= incoming_v` (`ASYNC`), áp dụng luôn xuống WAL và `storage`. Trả `ACK`.
-     * `incoming_v > current_version + 1` (Nhảy cóc version): Gọi `GET /api/v1/catch-up?from_version={current_version}` ở ngoài Lock mạng, nạp bù các bản ghi đã commit vào WAL/`storage`, xử lý `entry` hiện tại rồi trả `ACK` nếu đã lấp được gap.
-  3. Nếu không lấp được gap, Backup trả NACK; trong `/replicate`, Backup chỉ chờ tác vụ catch-up tối đa `REPLICATE_CATCHUP_DEADLINE` (mặc định 1.5 giây). Primary hiện chờ ACK tối đa 2 giây.
-  4. Pending đã chờ quá `PENDING_TTL` (mặc định 3 giây) bị bỏ và Backup lấy lại dữ liệu chuẩn từ Primary. Đây là heuristic: pending cũ vẫn có thể bị commit nếu commit đến trong cửa sổ TTL.
-* **Response từ Backup về Primary (`200 OK`):**
+  *(Với `SYNC`/`QUORUM`: `commit_version == version - 1`, `commit_entry_id == prev_entry_id`. Với `ASYNC` thông thường: `commit_version == version`, `commit_entry_id == entry_id`, `prev_entry_id` là ID của version `v - 1` đã commit.)*
+
+* **Quy trình xử lý nguyên tử tại Backup:**
+  1. **Bước 1 (Xác thực nguyên tử tiền tố `pending`):** Kiểm tra toàn bộ dải `[current_version + 1 .. min(commit_version, incoming_v - 1)]`:
+     - Phải có đủ mọi version liên tiếp (không có gap), còn hạn `PENDING_TTL`, và khớp chuỗi `commit_entry_id` / `prev_entry_id`.
+     - Nếu thiếu bất kỳ version nào (`GAP`) hoặc lệch danh tính (`STALE`): **không commit dở dang**, hủy tiền tố không hợp lệ và chuyển sang `/catch-up`.
+     - Chỉ khi toàn bộ tiền tố hợp lệ mới ghi xuống `backup_wal.jsonl` (qua `run_in_executor` + `os.fsync()`) và cập nhật `storage` + `current_version`.
+  2. **Bước 2:** Kiểm tra `incoming_v` so với `current_version`:
+     - `incoming_v <= current_version`: Bản ghi trùng lặp → Bỏ qua và trả `ACK`.
+     - `incoming_v == current_version + 1`: Đặt vào `pending[incoming_v]` (ghi đè pending rác cũ nếu có). Nếu `commit_version >= incoming_v` (`ASYNC`), commit luôn xuống WAL (qua `run_in_executor`) và `storage`. Trả `ACK`.
+     - `incoming_v > current_version + 1` (Gap): Gọi `GET /api/v1/catch-up?from_version={current_version}` ở ngoài Lock mạng (chờ tối đa `REPLICATE_CATCHUP_DEADLINE`, mặc định 1.5s), nạp bù theo lô (`_append_batch` qua `run_in_executor`), xử lý `entry` hiện tại rồi trả `ACK`.
+  3. Nếu không lấp được gap hoặc Backup đã phân kỳ (`DIVERGED`), trả `503 NACK`.
+
+* **Response Thành công (`200 OK`):**
 
     {
       "status": "ACK",
@@ -154,29 +169,24 @@ Với Backup, `status` có ngữ nghĩa cụ thể tại mục 3.3. Proxy phải
       "applied_version": 8
     }
 
-* **Response từ chối (`503 Service Unavailable`):**
+* **Response Từ chối (`503 Service Unavailable`):**
 
     {
       "status": "NACK",
       "node_id": "backup-1",
-      "reason": "GAP_NOT_FILLED",
+      "reason": "GAP_NOT_FILLED",   // "GAP_NOT_FILLED", "CATCHING_UP", "DIVERGED", "FAULT_INJECTED"
       "current_version": 7
     }
 
-  `reason` hiện có thể là `GAP_NOT_FILLED`, `CATCHING_UP` (đã chạm deadline khi tác vụ catch-up vẫn chạy), hoặc `DIVERGED` (Primary báo version thấp hơn lịch sử đã lưu của Backup). Bản ghi trùng version được ACK nếu Backup chưa bị phân kỳ.
-
-> **Định danh lần ghi:** Lệnh SYNC/QUORUM bị 503 không ghi WAL và version được dùng lại, nên Backup có thể giữ `pending[v]` của lần ghi đã huỷ. Khi commit tới `v` qua `/replicate` hoặc `/commit`, Backup so `commit_entry_id` với `entry_id` của `pending[v]`; khác nhau thì bỏ pending đó và catch-up bản chuẩn từ Primary. Thiếu một trong hai ID thì Backup bỏ qua kiểm tra (chỉ còn `PENDING_TTL`).
-
 ### 3.2. Xác nhận Commit — Pha Commit (`POST /api/v1/commit`)
-* **Mục đích:** Ngay sau khi Primary gom đủ ACK và commit thành công một lệnh `SYNC` hoặc `QUORUM`, Primary bắn ngầm thông báo này sang các Backup.
 * **Request Body:**
 
     {
       "commit_version": 8,
-      "commit_entry_id": "optional-committed-entry-id"
+      "commit_entry_id": "primary-8-112233445566"
     }
 
-* **Hành vi tại Backup:** Áp dụng tiền tố liên tục từ `current_version + 1` đến `commit_version`; dừng ở version bị thiếu, không nhảy qua gap. Nếu thiếu pending hoặc phát hiện pending đã cũ, Backup vẫn trả `COMMITTED` rồi bắt đầu catch-up nền. Commit đến muộn hoặc commit có version không lớn hơn `current_version` được bỏ qua (idempotent). Khi Backup đã phân kỳ, commit không thay đổi trạng thái và không khởi chạy catch-up.
+* **Hành vi tại Backup:** Áp dụng quy trình xác thực tiền tố nguyên tử từ `current_version + 1` đến `commit_version`. Nếu thiếu pending hoặc `entry_id` không khớp `commit_entry_id`, Backup trả `COMMITTED` và kích hoạt catch-up nền để lấy bản ghi chuẩn từ Primary. Commit lặp hoặc `commit_version <= current_version` là lũy đẳng (idempotent).
 * **Response (`200 OK`):**
 
     {
@@ -185,62 +195,43 @@ Với Backup, `status` có ngữ nghĩa cụ thể tại mục 3.3. Proxy phải
       "commit_version": 8
     }
 
-> `commit_entry_id` là `entry_id` của entry ở `commit_version` (xem Mục 3.1).
-
-### 3.3. Đọc dữ liệu từ Backup (`GET /api/v1/read/{key}`)
+### 3.3. Đọc dữ liệu từ Backup (`GET /api/v1/read/{key:path}`)
 * Trả về JSON giống hệt Mục 2.2 (`node_version` chỉ tính các bản ghi đã commit).
-* `CATCHING_UP`: khi catch-up đang diễn ra, trả về **`503 Service Unavailable`** (`{"detail": "NODE_CATCHING_UP"}`).
-* `DEGRADED`: trả `200 OK` từ dữ liệu cục bộ và kèm `node_version` thật. Trạng thái này xuất hiện sau `PRIMARY_FAILURES_BEFORE_DEGRADED` lần liên tiếp không liên lạc được Primary (mặc định 5), hoặc khi phát hiện Primary có version thấp hơn Backup. Sau khi phát hiện phân kỳ, Backup giữ `DEGRADED` đến khi tiến trình khởi động lại; không nhận replicate và không áp dụng catch-up.
-* `ALIVE`: Backup sẵn sàng đọc và xử lý replicate bình thường.
+* `CATCHING_UP`: trả **`503 Service Unavailable`** (`{"detail": "NODE_CATCHING_UP"}`).
+* `DEGRADED`: trả `200 OK` từ dữ liệu cục bộ kèm `node_version` thật. Xuất hiện sau `PRIMARY_FAILURES_BEFORE_DEGRADED` lần liên tiếp mất liên lạc với Primary (mặc định 5) hoặc khi Primary báo version thấp hơn WAL cục bộ (`diverged = true`).
+* `ALIVE`: phục vụ đọc và nhân bản bình thường.
 
-SV3 cần dựa vào `node_version`, không dựa vào `status`, để bảo đảm Read-Your-Writes và Monotonic Reads.
-
-### 3.4. Đồng bộ định kỳ (anti-entropy)
-
-Backup gọi `GET /api/v1/health` của Primary theo chu kỳ `SYNC_INTERVAL` (mặc định 5 giây). Nếu Primary có version mới hơn, Backup gọi catch-up để nạp các bản ghi đã commit còn thiếu. Vòng lặp cũng tiếp tục thử catch-up khi Backup đang `CATCHING_UP` hoặc `DEGRADED`; Backup đã phân kỳ không áp dụng thêm dữ liệu.
-
-### 3.5. Trạng thái debug (`GET /api/v1/debug/state`)
-
-Endpoint này chỉ phục vụ kiểm thử và debug, không thuộc API contract cho Proxy hay Client.
-
-    {
-      "status": "ALIVE",
-      "current_version": 12,
-      "pending": [],
-      "key_count": 4,
-      "wal_path": "data/backup_wal.jsonl",
-      "diverged": false,
-      "last_catchup": {
-        "time": 1728800020.123,
-        "entries_applied": 2,
-        "primary_version": 12,
-        "last_error": null
-      }
-    }
-
-`diverged` cho biết Backup đã phát hiện lịch sử của Primary thấp hơn WAL cục bộ hay chưa. Giá trị này chỉ được đặt trong tiến trình hiện tại và reset khi tiến trình khởi động lại.
+### 3.4. Đồng bộ định kỳ (Anti-Entropy) & Endpoint Debug
+* Backup kiểm tra `GET /api/v1/health` của Primary theo chu kỳ `SYNC_INTERVAL` (mặc định 5 giây) và tự catch-up nếu bị tụt hậu.
+* Các endpoint debug (không thuộc đường dữ liệu client):
+  * `GET /api/v1/debug/state`: trả `status`, `current_version`, `pending`, `key_count`, `wal_path`, `diverged`, `last_catchup`, `faults`, `storage` (tối đa 50 khóa gần nhất).
+  * `POST /api/v1/debug/faults`: cấu hình động `replicate_delay_ms`, `read_delay_ms`, `fail_replicate`, `fail_read` phục vụ kiểm thử E2E và Demo Dashboard.
+  * `POST /api/v1/debug/catchup`: kích hoạt catch-up ngay lập tức (hữu ích khi demo).
 
 ---
 
-## 4. API & QUY TẮC NHẤT QUÁN TẠI CLIENT PROXY (SINH VIÊN 3)
+## 4. THƯ VIỆN SMART CLIENT (FIG. 3-10) & HTTP PROXY (SINH VIÊN 3)
 
-### 4.1. Các Endpoint của Client Proxy (`Port 8080`)
-* **`POST /api/v1/write`:** Chuyển tiếp yêu cầu `PUT` / `DELETE` tới `POST {PRIMARY_URL}/api/v1/write` (giữ nguyên định dạng Request/Response như Mục 2.1). Hỗ trợ tuỳ chọn header `X-Session-ID` hoặc query `session_id` (mặc định `"default"`).
-* **`GET /api/v1/read/{key}`:** Định tuyến đọc thông minh qua các Backup Node (Round-Robin) kèm kiểm tra tính nhất quán và Failover, trả về định dạng JSON chuẩn như Mục 2.2.
-* **`GET /api/v1/health`:** Kiểm tra trạng thái Proxy (`{"status": "ALIVE", "node_id": "proxy", "role": "PROXY", "current_version": ..., "last_written_version": ..., "last_read_version": ..., "primary_url": ..., "backups": [...]}`).
-* **`GET /api/v1/session` & `DELETE /api/v1/session`:** Truy vấn hoặc đặt lại trạng thái phiên (`last_written_version`, `last_read_version`, `local_cache`) và bộ đếm thống kê phục vụ kiểm thử.
-* **`GET /api/v1/stats`:** Trả về thống kê chi tiết (`total_writes`, `total_reads`, `backup_hits`, `primary_hits`, `cache_hits`, `stale_rejections`, `backup_failovers`, `primary_fallbacks`, `stale_rejection_rate`).
+### 4.1. Kiến trúc Hai Lớp (Library + HTTP Sidecar)
+1. **Thư viện Client-Side Middleware (`client_proxy/smart_client.py` — đúng Tanenbaum Fig. 3-10):**
+   - Cung cấp `SmartKVClient` (đồng bộ) và `AsyncSmartKVClient` (bất đồng bộ) cho phép ứng dụng Client gọi trực tiếp `put(key, value, consistency=...)`, `delete(key, consistency=...)`, `get(key, bypass_cache=False)` và `get_with_meta(key)` mà không cần biết cấu trúc cụm phía dưới.
+2. **HTTP Sidecar / Gateway (`client_proxy/proxy.py`, cổng `8080`):**
+   - Bọc ngoài `AsyncSmartKVClient`, quản lý nhiều phiên (`X-Session-ID` hoặc query `session_id`) với giới hạn LRU `MAX_SESSIONS` (mặc định `1000`). Các lệnh đọc trạng thái `GET /api/v1/health` và `GET /api/v1/session` không cấp phát phiên mới (chống rò rỉ RAM).
+   - Endpoints:
+     * `POST /api/v1/write`
+     * `GET /api/v1/read/{key:path}` (hỗ trợ `?bypass_cache=true`, `?cache_mode=read_through|fallback`, hoặc header `Cache-Control: no-cache`)
+     * `GET /api/v1/health`, `GET /api/v1/session`, `DELETE /api/v1/session`, `GET /api/v1/stats`
+   - Response headers chẩn đoán: `X-Session-ID`, `X-Proxy-Source` (`local_cache` / `backup` / `primary`), `X-Proxy-Node`, `X-Required-Version`, `X-Stale-Rejected`, `X-Failover-Count`, `X-Cache-Hit`.
 
-### 4.2. Quy tắc Đảm bảo Nhất quán & Failover
-1. **Theo dõi Phiên (Session Tracking):** Lưu `last_written_version`, `last_read_version` và `local_cache` (hỗ trợ cả Tombstone khi `DELETE`).
-2. **Khi Ghi (`PUT` / `DELETE`):** Gửi lên `POST {PRIMARY_URL}/api/v1/write`. Nếu nhận `200 OK`, cập nhật `last_written_version = max(last_written_version, resp["version"])` và lưu vào `local_cache`. Nếu lỗi (`400` / `503`), giữ nguyên trạng thái phiên và trả lỗi về Client.
+### 4.2. Quy tắc Nhất quán, Local Cache (TTL + LRU) & Failover
+1. **Theo dõi Phiên:** Duy trì `last_written_version`, `last_read_version` và `local_cache` (LRU tối đa `CACHE_MAX_SIZE`, mỗi mục lưu `value`, `version`, `node_version`, `deleted`, `cached_at`).
+2. **Khi Ghi (`PUT` / `DELETE`):** Gửi lên Primary. Nếu `200 OK`, cập nhật `last_written_version`, ghi write-through vào `local_cache` (bao gồm Tombstone khi `DELETE`). Chỉ khi `version == prev_required_version + 1` (không có ghi ngoài xen giữa) thì các mục cache khác còn hạn mới được nâng `node_version = version`; ngược lại giữ nguyên `node_version` cũ.
    * `503 PRIMARY_UNREACHABLE`: không kết nối được Primary, lệnh ghi chắc chắn chưa được nhận.
    * `504 WRITE_OUTCOME_UNKNOWN`: đã gửi nhưng mất phản hồi (quá `WRITE_TIMEOUT`); Primary có thể đã commit. Phiên không ghi nhận version này nên RYW không bao phủ lệnh ghi đó; Client cần đọc lại để xác minh.
-   * Không gửi `X-Session-ID`/`session_id` thì mọi request dùng chung phiên `"default"`. Proxy giữ tối đa `MAX_SESSIONS` phiên (bỏ phiên ít dùng nhất, phiên bị bỏ mất đảm bảo nhất quán và bắt đầu lại từ 0) và `MAX_CACHE_ENTRIES` khóa trong `local_cache` mỗi phiên.
+   * Không gửi `X-Session-ID`/`session_id` thì mọi request dùng chung phiên `"default"`. Phiên bị loại do vượt `MAX_SESSIONS` mất đảm bảo nhất quán và bắt đầu lại từ 0.
 3. **Khi Đọc (`GET`):**
-   * Tính phiên bản tối thiểu cần đạt: `required_version = max(last_written_version, last_read_version)`.
-   * Gọi `GET /api/v1/read/{key}` tới các Backup Node theo thứ tự Round-Robin (`timeout = 2.0s`).
-   * **Failover:** Nếu Backup timeout hoặc trả về `503` -> Thử Backup còn lại hoặc gọi thẳng vào Primary.
-   * **Kiểm tra Read-Your-Writes & Monotonic Reads:** So sánh trường **`"node_version"`** của node trả về với `required_version`:
-     * Nếu `resp["node_version"] < required_version`: Từ chối dữ liệu cũ, thử Backup tiếp theo hoặc gọi đọc trực tiếp từ Primary (hoặc lấy từ `local_cache` nếu Primary không khả dụng).
-     * Nếu `resp["node_version"] >= required_version`: Hợp lệ -> Cập nhật `last_read_version = max(last_read_version, resp["node_version"])`, đồng bộ `local_cache` và trả kết quả cho Client.
+   * Tính `required_version = max(last_written_version, last_read_version)`.
+   * **Bước 0 (Read-Through Cache):** Nếu `cache_mode == "read_through"` và không `bypass_cache`, kiểm tra `local_cache[key]`. Chỉ hit khi **còn hạn `CACHE_TTL`** VÀ **`cached.node_version >= required_version`** (0 network RTT).
+   * **Bước 1 (Backup Round-Robin & Failover):** Gọi lần lượt các Backup (`timeout = READ_TIMEOUT`, mặc định `2.0s`). Nếu timeout / lỗi mạng / HTTP `503` → tự động Failover sang Backup kế tiếp. Nếu `node_version < required_version` → từ chối dữ liệu cũ (`stale_rejections += 1`) để bảo vệ **Read-Your-Writes** và **Monotonic Reads**.
+   * **Bước 2 (Fallback Primary):** Nếu các Backup lỗi hoặc đều cũ hơn `required_version`, gọi trực tiếp Primary và kiểm tra `node_version >= required_version`.
+   * **Bước 3 (Fallback `local_cache` nghiêm ngặt):** Nếu cả Backup và Primary đều không trả được dữ liệu hợp lệ, chỉ dùng `local_cache[key]` khi **còn hạn TTL** VÀ **`cached.node_version >= required_version`** (trả về `node_version` thật, **tuyệt đối không giả mạo `node_version`** cho dữ liệu cũ). Nếu không đạt → trả `503 READ_FAILED`.
