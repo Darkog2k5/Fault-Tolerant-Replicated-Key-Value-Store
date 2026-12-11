@@ -35,7 +35,7 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
     {
       "operation": "PUT",           // Bắt buộc: "PUT" hoặc "DELETE"
       "key": "user_101",            // Bắt buộc: Khóa dữ liệu (không rỗng)
-      "value": "Nguyen Van A",      // Bắt buộc nếu là PUT (hỗ trợ chuỗi/số/bool/JSON), null nếu DELETE
+      "value": "Nguyen Van A",      // Bắt buộc nếu là PUT (JSON chuẩn bất kỳ; NaN/Infinity/ký tự Unicode lỗi bị từ chối 400), null nếu DELETE
       "consistency": "QUORUM",      // Tuỳ chọn: "SYNC" (mặc định), "ASYNC", hoặc "QUORUM"
       "quorum_w": 2                 // Tuỳ chọn: Số node tối thiểu cần ACK khi chạy QUORUM (1 <= W <= N, mặc định W=2)
     }
@@ -89,7 +89,7 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
     }
 
 ### 2.3. Phục hồi dữ liệu sau sự cố (`GET /api/v1/catch-up?from_version={v}`)
-* **Mục đích:** Dành cho Backup gọi khi khởi động lại hoặc khi phát hiện khuyết version (gap) / không khớp `entry_id`. Trả về danh sách các bản ghi **đã commit** có `version > from_version`.
+* **Mục đích:** Dành cho Backup gọi khi khởi động lại hoặc khi phát hiện khuyết version (gap) / không khớp `entry_id`. Trả về danh sách các bản ghi **đã commit** có `version > from_version`. Backup gửi `from_version = current_version - 1` để nhận lại cả bản ghi cuối nó đang giữ: nếu `entry_id` khác nhau thì hai bên có lịch sử khác nhau → Backup đánh dấu `diverged`, không áp dụng gì.
 * **Response (`200 OK`):**
 
     {
@@ -158,7 +158,7 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
   2. **Bước 2:** Kiểm tra `incoming_v` so với `current_version`:
      - `incoming_v <= current_version`: Bản ghi trùng lặp → Bỏ qua và trả `ACK`. Nếu `entry_id` khác bản đã commit ở version đó → trả `503 NACK` với `ENTRY_MISMATCH` (không đánh dấu phân kỳ, vì có thể chỉ là gói đến muộn của lần ghi đã huỷ).
      - `incoming_v == current_version + 1`: Nếu `prev_entry_id` khác `entry_id` đã commit ở `current_version` thì hai bên có lịch sử khác nhau → đánh dấu `diverged`, trả `503 NACK` với `DIVERGED`. Ngược lại đặt vào `pending[incoming_v]` (ghi đè pending rác cũ nếu có). Nếu `commit_version >= incoming_v` (`ASYNC`), commit luôn xuống WAL (qua `run_in_executor`) và `storage`. Trả `ACK`.
-     - `incoming_v > current_version + 1` (Gap): Gọi `GET /api/v1/catch-up?from_version={current_version}` ở ngoài Lock mạng (chờ tối đa `REPLICATE_CATCHUP_DEADLINE`, mặc định 1.5s), nạp bù theo lô (`_append_batch` qua `run_in_executor`), xử lý `entry` hiện tại rồi trả `ACK`.
+     - `incoming_v > current_version + 1` (Gap): Gọi `GET /api/v1/catch-up?from_version={current_version - 1}` (xem 2.3) ở ngoài Lock mạng (chờ tối đa `REPLICATE_CATCHUP_DEADLINE`, mặc định 1.5s), nạp bù theo lô (`_append_batch` qua `run_in_executor`), xử lý `entry` hiện tại rồi trả `ACK`.
   3. Nếu không lấp được gap hoặc Backup đã phân kỳ (`DIVERGED`), trả `503 NACK`.
 
 * **Response Thành công (`200 OK`):**
@@ -198,7 +198,7 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
 ### 3.3. Đọc dữ liệu từ Backup (`GET /api/v1/read/{key:path}`)
 * Trả về JSON giống hệt Mục 2.2 (`node_version` chỉ tính các bản ghi đã commit).
 * `CATCHING_UP`: trả **`503 Service Unavailable`** (`{"detail": "NODE_CATCHING_UP"}`).
-* `DEGRADED`: trả `200 OK` từ dữ liệu cục bộ kèm `node_version` thật. Xuất hiện sau `PRIMARY_FAILURES_BEFORE_DEGRADED` lần liên tiếp mất liên lạc với Primary (mặc định 5) hoặc khi Primary báo version thấp hơn WAL cục bộ (`diverged = true`).
+* `DEGRADED`: trả `200 OK` từ dữ liệu cục bộ kèm `node_version` thật. Xuất hiện sau `PRIMARY_FAILURES_BEFORE_DEGRADED` lần liên tiếp mất liên lạc với Primary (mặc định 5) hoặc khi phân kỳ (`diverged = true`): Primary báo version thấp hơn version Backup đang có lúc gửi request, hoặc giữ `entry_id` khác ở cùng version. Cờ này chỉ mất khi khởi động lại; muốn Backup lấy lại dữ liệu từ Primary thì phải xoá `DATA_DIR` của nó.
 * `ALIVE`: phục vụ đọc và nhân bản bình thường.
 
 ### 3.4. Đồng bộ định kỳ (Anti-Entropy) & Endpoint Debug
@@ -232,6 +232,6 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
 3. **Khi Đọc (`GET`):**
    * Tính `required_version = max(last_written_version, last_read_version)`.
    * **Bước 0 (Read-Through Cache):** Nếu `cache_mode == "read_through"` và không `bypass_cache`, kiểm tra `local_cache[key]`. Chỉ hit khi **còn hạn `CACHE_TTL`** VÀ **`cached.node_version >= required_version`** (0 network RTT).
-   * **Bước 1 (Backup Round-Robin & Failover):** Gọi lần lượt các Backup (`timeout = READ_TIMEOUT`, mặc định `2.0s`). Nếu timeout / lỗi mạng / HTTP `503` → tự động Failover sang Backup kế tiếp. Nếu `node_version < required_version` → từ chối dữ liệu cũ (`stale_rejections += 1`) để bảo vệ **Read-Your-Writes** và **Monotonic Reads**.
+   * **Bước 1 (Backup Round-Robin & Failover):** Gọi lần lượt các Backup (`timeout = READ_TIMEOUT`, mặc định `2.0s`). Nếu timeout / lỗi mạng / HTTP `503` → tự động Failover sang Backup kế tiếp. Backup vừa timeout/mất kết nối được cho nghỉ 5 giây: xếp sau cả Primary để các lần đọc sau không phải chờ timeout lại (vẫn được tính vào `X-Failover-Count`). Nếu `node_version < required_version` → từ chối dữ liệu cũ (`stale_rejections += 1`) để bảo vệ **Read-Your-Writes** và **Monotonic Reads**.
    * **Bước 2 (Fallback Primary):** Nếu các Backup lỗi hoặc đều cũ hơn `required_version`, gọi trực tiếp Primary và kiểm tra `node_version >= required_version`.
    * **Bước 3 (Fallback `local_cache` nghiêm ngặt):** Nếu cả Backup và Primary đều không trả được dữ liệu hợp lệ, chỉ dùng `local_cache[key]` khi **còn hạn TTL** VÀ **`cached.node_version >= required_version`** (trả về `node_version` thật, **tuyệt đối không giả mạo `node_version`** cho dữ liệu cũ). Nếu không đạt → trả `503 READ_FAILED`.
