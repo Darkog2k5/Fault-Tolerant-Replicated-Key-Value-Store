@@ -430,6 +430,28 @@
   </div>
 
   <script>
+    // Key/value do người dùng nhập: phải escape trước khi ghép vào innerHTML.
+    function esc(text) {
+      const el = document.createElement("span");
+      el.textContent = text;
+      return el.innerHTML;
+    }
+
+    async function fetchJson(url, options) {
+      const res = await fetch(url, options);
+      const text = await res.text();
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { detail: text };
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${JSON.stringify(data.detail ?? data)}`);
+      return data;
+    }
+
+    window.addEventListener("unhandledrejection", (e) => addLog(String(e.reason), "err"));
+
     function badgeClass(status) {
       if (status === "ALIVE") return "b-alive";
       if (status === "CATCHING_UP") return "b-catch";
@@ -443,7 +465,7 @@
       const cls = level === "err" ? "err-txt" : level === "warn" ? "warn-txt" : "ok-txt";
       const div = document.createElement("div");
       div.className = "log-item";
-      div.innerHTML = `<span style="color:#64748b">[${ts}]</span> <span class="${cls}">${msg}</span>`;
+      div.innerHTML = `<span style="color:#64748b">[${ts}]</span> <span class="${cls}">${esc(msg)}</span>`;
       box.prepend(div);
     }
 
@@ -451,34 +473,31 @@
       const entries = Object.entries(storageObj || {});
       if (!entries.length) return `<div style="font-size:12px;color:#64748b;">(Chưa có khóa nào)</div>`;
       const rows = entries.slice(-8).reverse().map(([k, v]) => {
-        const valStr = v.deleted ? '<span class="err-txt">TOMBSTONE (deleted)</span>' : JSON.stringify(v.value);
-        return `<tr><td>${k}</td><td>${valStr}</td><td>v${v.version}</td></tr>`;
+        const valStr = v.deleted ? '<span class="err-txt">TOMBSTONE (deleted)</span>' : esc(JSON.stringify(v.value));
+        return `<tr><td>${esc(k)}</td><td>${valStr}</td><td>v${v.version}</td></tr>`;
       }).join("");
       return `<div class="scroll-table"><table class="kv-table"><thead><tr><th>Key</th><th>Value</th><th>Ver</th></tr></thead><tbody>${rows}</tbody></table></div>`;
     }
 
     async function setFault(node, payload) {
-      const res = await fetch("/api/dashboard/faults", {
+      const data = await fetchJson("/api/dashboard/faults", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ node, ...payload }),
       });
-      const data = await res.json();
       addLog(`Cập nhật fault trên ${node}: ${JSON.stringify(data.faults || data)}`, "warn");
       refreshCluster();
     }
 
     async function triggerCatchup(node) {
-      const res = await fetch(`/api/dashboard/catchup/${node}`, { method: "POST" });
-      const data = await res.json();
+      const data = await fetchJson(`/api/dashboard/catchup/${node}`, { method: "POST" });
       addLog(`Kích hoạt Catch-Up trên ${node}: caught_up=${data.caught_up}, version=${data.state?.current_version}`, "ok");
       refreshCluster();
     }
 
     async function refreshCluster() {
       try {
-        const res = await fetch("/api/dashboard/cluster");
-        const data = await res.json();
+        const data = await fetchJson("/api/dashboard/cluster");
         const grid = document.getElementById("nodesGrid");
         grid.innerHTML = data.nodes.map(n => {
           const st = n.health?.status || "OFFLINE";
@@ -557,12 +576,11 @@
         consistency: document.getElementById("wMode").value,
         quorum_w: parseInt(document.getElementById("wQuorum").value, 10) || 2,
       };
-      const res = await fetch("/api/dashboard/write", {
+      const out = await fetchJson("/api/dashboard/write", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const out = await res.json();
       document.getElementById("writeResult").textContent = JSON.stringify(out, null, 2);
       document.getElementById("rKey").value = payload.key;
       if (out.ok) {
@@ -579,12 +597,11 @@
         raw_target: document.getElementById("rRawTarget").value,
         bypass_cache: document.getElementById("rBypass").value === "true",
       };
-      const res = await fetch("/api/dashboard/read", {
+      const out = await fetchJson("/api/dashboard/read", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      const out = await res.json();
       document.getElementById("rawReadBox").textContent = JSON.stringify(out.raw, null, 2);
       document.getElementById("smartReadBox").textContent = JSON.stringify(out.smart, null, 2);
       if (out.smart?.ok) {
@@ -600,15 +617,22 @@
       const outBox = document.getElementById("demoOutput");
       outBox.style.display = "block";
       outBox.textContent = `Đang chạy kịch bản '${scenario}' trên cụm thật...`;
-      const res = await fetch(`/api/dashboard/demo/${scenario}`, { method: "POST" });
-      const data = await res.json();
+      let data;
+      try {
+        data = await fetchJson(`/api/dashboard/demo/${scenario}`, { method: "POST" });
+      } catch (e) {
+        outBox.textContent = `Demo thất bại: ${e.message}`;
+        addLog(`Demo '${scenario}' thất bại: ${e.message}`, "err");
+        refreshCluster();
+        return;
+      }
       outBox.textContent = JSON.stringify(data, null, 2);
       addLog(`Hoàn thành kịch bản Demo: ${data.scenario || scenario}`, "ok");
       refreshCluster();
     }
 
     async function resetSession() {
-      await fetch("/api/dashboard/session/reset", { method: "POST" });
+      await fetchJson("/api/dashboard/session/reset", { method: "POST" });
       addLog("Đã reset phiên SmartKVClient về version 0", "warn");
       refreshCluster();
     }

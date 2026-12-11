@@ -319,9 +319,40 @@ async def reset_smart_session():
     return {"status": "RESET", "session": smart_kv.session.to_dict()}
 
 
+async def _inject_fault(url: str, faults: Dict[str, Any]) -> None:
+    assert admin_http is not None
+    # 403 khi Backup không bật ENABLE_FAULT_INJECTION: phải báo lỗi, không chạy demo giả.
+    (await admin_http.post(f"{url}/api/v1/debug/faults", json=faults)).raise_for_status()
+
+
+async def _clear_faults() -> None:
+    """Gỡ mọi lỗi đang tiêm; bỏ qua Backup đang chết (khởi động lại là hết lỗi)."""
+    assert admin_http is not None
+    clean = {"replicate_delay_ms": 0, "read_delay_ms": 0, "fail_replicate": False, "fail_read": False}
+    for url in BACKUP_URLS:
+        try:
+            await admin_http.post(f"{url}/api/v1/debug/faults", json=clean)
+        except httpx.HTTPError:
+            pass
+
+
 @app.post("/api/dashboard/demo/{scenario}")
 async def run_guided_demo(scenario: str):
-    """Chạy 1 trong 4 kịch bản demo trực tiếp cho buổi bảo vệ đồ án."""
+    """Chạy 1 trong 4 kịch bản demo; kịch bản hỏng giữa chừng không được để lại lỗi tiêm trên Backup."""
+    try:
+        return await _run_scenario(scenario)
+    except SmartClientError as err:
+        raise HTTPException(status_code=err.status_code, detail=err.detail) from err
+    except (httpx.HTTPError, KeyError) as err:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Demo dừng giữa chừng vì một node không phản hồi đúng (cần đủ 3 node ALIVE): {err!r}",
+        ) from err
+    finally:
+        await _clear_faults()
+
+
+async def _run_scenario(scenario: str) -> Dict[str, Any]:
     assert smart_kv is not None and admin_http is not None
     if len(BACKUP_URLS) < 2:
         raise HTTPException(status_code=400, detail="Cần tối thiểu 2 Backup để chạy kịch bản demo.")
@@ -331,11 +362,11 @@ async def run_guided_demo(scenario: str):
 
     if scenario == "ryw":
         # Demo 1: Read-Your-Writes dưới độ trễ ASYNC
-        await admin_http.post(f"{b1_url}/api/v1/debug/faults", json={"fail_replicate": True})
-        await admin_http.post(f"{b2_url}/api/v1/debug/faults", json={"replicate_delay_ms": 2500})
+        await _inject_fault(b1_url, {"fail_replicate": True})
+        await _inject_fault(b2_url, {"replicate_delay_ms": 2500})
         steps.append({"step": "1. Tiêm lag 2500ms trên Backup 2 & tạm chặn replicate Backup 1"})
 
-        key = f"demo_ryw_{int(time.time()) % 1000}"
+        key = f"demo_ryw_{int(time.time())}"
         val = f"fresh_{int(time.time()) % 10000}"
         w = await smart_kv.put(key, val, consistency="ASYNC")
         steps.append({"step": f"2. SmartClient ghi ASYNC {key}='{val}'", "version": w["version"]})
@@ -357,8 +388,8 @@ async def run_guided_demo(scenario: str):
         )
 
         # Khôi phục lại bình thường
-        await admin_http.post(f"{b1_url}/api/v1/debug/faults", json={"fail_replicate": False})
-        await admin_http.post(f"{b2_url}/api/v1/debug/faults", json={"replicate_delay_ms": 0})
+        await _inject_fault(b1_url, {"fail_replicate": False})
+        await _inject_fault(b2_url, {"replicate_delay_ms": 0})
         await admin_http.post(f"{b1_url}/api/v1/debug/catchup")
         await admin_http.post(f"{b2_url}/api/v1/debug/catchup")
         steps.append({"step": "4. Đã gỡ lag và kích hoạt Catch-Up để cụm hội tụ"})
@@ -366,10 +397,10 @@ async def run_guided_demo(scenario: str):
 
     if scenario == "monotonic":
         # Demo 2: Monotonic Reads khi 2 Backup lệch version
-        key = f"demo_mr_{int(time.time()) % 1000}"
+        key = f"demo_mr_{int(time.time())}"
         w1 = await smart_kv.put(key, "version_OLD", consistency="SYNC")
         await asyncio.sleep(0.15)
-        await admin_http.post(f"{b2_url}/api/v1/debug/faults", json={"fail_replicate": True})
+        await _inject_fault(b2_url, {"fail_replicate": True})
         w2 = await smart_kv.put(key, "version_NEW", consistency="ASYNC")
         await asyncio.sleep(0.25)
 
@@ -401,14 +432,14 @@ async def run_guided_demo(scenario: str):
             )
         finally:
             await reader.aclose()
-            await admin_http.post(f"{b2_url}/api/v1/debug/faults", json={"fail_replicate": False})
+            await _inject_fault(b2_url, {"fail_replicate": False})
             await admin_http.post(f"{b2_url}/api/v1/debug/catchup")
         steps.append({"step": "4. Đã khôi phục Backup 2 & đồng bộ bù"})
         return {"scenario": "Monotonic Reads (Chống đọc lùi thời gian)", "steps": steps}
 
     if scenario == "cache":
         # Demo 3: Read-Through Local Cache & Invalidation
-        key = f"demo_cache_{int(time.time()) % 1000}"
+        key = f"demo_cache_{int(time.time())}"
         await smart_kv.put(key, "cached_v1", consistency="SYNC")
         await asyncio.sleep(0.1)
         d_net, m_net = await smart_kv.get_with_meta(key, bypass_cache=True)
@@ -427,13 +458,14 @@ async def run_guided_demo(scenario: str):
 
     if scenario == "failover":
         # Demo 4: Failover & Catch-Up Recovery
-        await admin_http.post(f"{b1_url}/api/v1/debug/faults", json={"fail_replicate": True, "fail_read": True})
-        key = f"demo_ha_{int(time.time()) % 1000}"
+        await _inject_fault(b1_url, {"fail_replicate": True, "fail_read": True})
+        key = f"demo_ha_{int(time.time())}"
         w = await smart_kv.put(key, "survived_b1_failure", consistency="QUORUM", quorum_w=2)
+        smart_kv._rr_index = 0  # thử Backup 1 (đang lỗi) trước để lần nào cũng thấy failover
         d_ha, m_ha = await smart_kv.get_with_meta(key, bypass_cache=True)
         b1_before = (await admin_http.get(f"{b1_url}/api/v1/health")).json()
 
-        await admin_http.post(f"{b1_url}/api/v1/debug/faults", json={"fail_replicate": False, "fail_read": False})
+        await _inject_fault(b1_url, {"fail_replicate": False, "fail_read": False})
         cu = (await admin_http.post(f"{b1_url}/api/v1/debug/catchup")).json()
         b1_after = (await admin_http.get(f"{b1_url}/api/v1/read/{key}")).json()
 
