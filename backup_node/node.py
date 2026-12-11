@@ -202,12 +202,24 @@ class BackupNode:
                 f"Chỉ được ghi version {self.current_version + 1}, "
                 f"không thể ghi {entry['version']}"
             )
+        self._append_wal([entry])
+
+    def _append_wal(self, entries: list[dict[str, Any]]) -> None:
+        """Ghi nối và fsync; lỗi giữa chừng thì cắt phần ghi dở để WAL không hỏng ở giữa."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(self._wal_entry(entry), ensure_ascii=False) + "\n"
-        with self.wal_file.open("a", encoding="utf-8", newline="") as file:
-            file.write(line)
-            file.flush()
-            os.fsync(file.fileno())
+        data = "".join(
+            json.dumps(self._wal_entry(entry), ensure_ascii=False) + "\n"
+            for entry in entries
+        ).encode("utf-8")
+        with self.wal_file.open("ab", buffering=0) as file:
+            start = file.tell()
+            try:
+                if file.write(data) != len(data):
+                    raise OSError("ghi WAL không đủ byte (đĩa đầy?)")
+                os.fsync(file.fileno())
+            except OSError:
+                file.truncate(start)
+                raise
 
     def _append_batch(self, entries: list[dict[str, Any]]) -> None:
         if not entries:
@@ -220,15 +232,7 @@ class BackupNode:
                     f"nhận {entry['version']}"
                 )
             expected += 1
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        lines = "".join(
-            json.dumps(self._wal_entry(entry), ensure_ascii=False) + "\n"
-            for entry in entries
-        )
-        with self.wal_file.open("a", encoding="utf-8", newline="") as file:
-            file.write(lines)
-            file.flush()
-            os.fsync(file.fileno())
+        self._append_wal(entries)
 
     def _apply_to_storage(self, entry: dict[str, Any]) -> None:
         self._committed_ids[entry["version"]] = entry.get("entry_id")
@@ -478,7 +482,8 @@ class BackupNode:
             client = await self._get_primary_client()
             response = await client.get(
                 f"{self.primary_url}/api/v1/catch-up",
-                params={"from_version": from_version},
+                # Lấy cả bản ghi cuối đã có để đối chiếu entry_id với Primary.
+                params={"from_version": max(from_version - 1, 0)},
                 timeout=httpx.Timeout(
                     self.catchup_http_timeout, connect=self.connect_timeout
                 ),
@@ -498,10 +503,11 @@ class BackupNode:
                     self.is_catching_up = False
                     self.last_catchup["entries_applied"] = 0
                     return False
-                if primary_version < self.current_version:
+                # So với version lúc gửi: trong khi chờ, Backup có thể vừa commit thêm.
+                if primary_version < from_version:
                     self._mark_diverged_locked(
                         f"Primary báo version={primary_version}, thấp hơn Backup "
-                        f"version={self.current_version}; giữ nguyên dữ liệu cục bộ"
+                        f"version={from_version}; giữ nguyên dữ liệu cục bộ"
                     )
                     self.last_catchup["entries_applied"] = 0
                     return False
@@ -511,6 +517,13 @@ class BackupNode:
                 expected = self.current_version + 1
                 for entry in entries:
                     if entry["version"] <= self.current_version:
+                        if self._committed_id_differs(entry["version"], entry.get("entry_id")):
+                            self._mark_diverged_locked(
+                                f"Primary giữ bản ghi khác ở version={entry['version']}; "
+                                "giữ nguyên dữ liệu cục bộ"
+                            )
+                            self.last_catchup["entries_applied"] = 0
+                            return False
                         continue
                     if entry["version"] != expected:
                         self.log(
@@ -583,13 +596,14 @@ class BackupNode:
             parsed.append(dict(raw_entry))
         return primary_version, parsed
 
-    async def _record_primary_success(self, primary_version: int) -> bool:
+    async def _record_primary_success(self, primary_version: int, version_at_request: int) -> bool:
         async with self.lock:
             self._primary_failures = 0
-            if primary_version < self.current_version:
+            # So với version lúc gửi: trong khi chờ, Backup có thể vừa commit thêm.
+            if primary_version < version_at_request:
                 self._mark_diverged_locked(
                     f"Primary báo version={primary_version}, thấp hơn Backup "
-                    f"version={self.current_version}; giữ nguyên dữ liệu cục bộ"
+                    f"version={version_at_request}; giữ nguyên dữ liệu cục bộ"
                 )
                 return False
             if self.diverged:
@@ -626,6 +640,7 @@ class BackupNode:
         self.is_catching_up = False
 
     async def probe_primary(self) -> int | None:
+        version_at_request = self.current_version
         try:
             client = await self._get_primary_client()
             response = await client.get(
@@ -641,7 +656,7 @@ class BackupNode:
             version = data["current_version"]
             if version < 0:
                 raise ValueError("current_version âm")
-            await self._record_primary_success(version)
+            await self._record_primary_success(version, version_at_request)
             return version
         except asyncio.CancelledError:
             raise

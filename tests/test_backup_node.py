@@ -638,13 +638,13 @@ def test_primary_success_probe_does_not_clear_diverged_flag(tmp_path):
     node.load_wal()
 
     async def record_primary_versions():
-        lower_version_result = await node._record_primary_success(primary.version)
+        lower_version_result = await node._record_primary_success(primary.version, node.current_version)
         primary.entries = [
             make_entry(1, value="primary"),
             make_entry(2, value="new-primary-entry"),
         ]
         catchup_result = await node._perform_catchup()
-        current_version_result = await node._record_primary_success(primary.version)
+        current_version_result = await node._record_primary_success(primary.version, node.current_version)
         return lower_version_result, catchup_result, current_version_result
 
     before_wal = node.wal_file.read_bytes()
@@ -839,3 +839,73 @@ def test_concurrent_gap_detections_share_one_catchup_call(tmp_path):
         assert [response.status_code for response in results] == [200, 200]
         assert primary.catchup_calls == 1
 
+
+def test_catchup_detects_primary_with_other_history_even_when_ahead(tmp_path):
+    """Primary mất đĩa rồi ghi vượt version của Backup: phải phân kỳ, không nối hai lịch sử vào nhau."""
+    primary = FakePrimary([make_entry(v, value="x", entry_id=f"cu-{v}") for v in (1, 2)])
+    node = make_node(tmp_path, primary)
+    with open_client(node) as client:
+        start_alive(client, primary)
+        assert wait_until(lambda: node.current_version == 2)
+        primary.entries = [make_entry(v, value="x", entry_id=f"moi-{v}") for v in (1, 2, 3)]
+        client.post("/api/v1/debug/catchup")
+        assert node.diverged is True
+        assert node.current_version == 2
+
+
+def test_commit_during_health_probe_is_not_divergence(tmp_path):
+    """Backup commit v1 trong lúc chờ phản hồi health còn ghi version=0: không phải phân kỳ."""
+
+    async def run():
+        async def handler(request):
+            assert (await node.replicate(body(1, 1)))[0]
+            return httpx.Response(200, json={"current_version": 0})
+
+        primary = FakePrimary()
+        primary.transport = httpx.MockTransport(handler)
+        node = make_node(tmp_path, primary)
+        node.load_wal()
+        await node.probe_primary()
+        await node.close()
+        return node
+
+    node = asyncio.run(run())
+    assert node.current_version == 1
+    assert node.diverged is False
+
+
+def test_commit_during_catchup_is_not_divergence(tmp_path):
+    async def run():
+        async def handler(request):
+            assert (await node.replicate(body(1, 1)))[0]
+            return httpx.Response(
+                200, json={"current_primary_version": 0, "missed_count": 0, "entries": []}
+            )
+
+        primary = FakePrimary()
+        primary.transport = httpx.MockTransport(handler)
+        node = make_node(tmp_path, primary)
+        node.load_wal()
+        await node.catch_up()
+        await node.close()
+        return node
+
+    node = asyncio.run(run())
+    assert node.current_version == 1
+    assert node.diverged is False
+
+
+def test_failed_wal_append_leaves_no_partial_record(tmp_path, monkeypatch):
+    node = make_node(tmp_path, FakePrimary())
+    node.load_wal()
+
+    def broken_fsync(_):
+        raise OSError("đĩa lỗi")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("node.os.fsync", broken_fsync)
+        with pytest.raises(OSError):
+            node._append_batch([make_entry(1, value="x"), make_entry(2, value="x")])
+    node._append_batch([make_entry(1, value="x"), make_entry(2, value="x")])
+    node.load_wal()
+    assert node.current_version == 2
