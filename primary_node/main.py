@@ -136,7 +136,8 @@ def load_wal_from_disk():
             current_version = entry["version"]
             valid_lines.append(raw_line.rstrip(b"\r") + b"\n")
 
-        if need_truncate:
+        # Thiếu newline cuối (crash đúng byte đó) thì lần append sau sẽ dính vào dòng cũ.
+        if need_truncate or not raw_bytes.endswith(b"\n"):
             f.seek(0)
             f.writelines(valid_lines)
             f.truncate()

@@ -553,6 +553,26 @@ class TestPrimaryNodeComprehensive(unittest.TestCase):
             main_mod.load_wal_from_disk()
             shutil.rmtree(bad_wal_dir, ignore_errors=True)
 
+    def test_14_wal_last_line_missing_newline_keeps_committed_entries(self):
+        wal_dir = tempfile.mkdtemp(prefix="kv_wal_newline_")
+        orig_data_dir, orig_wal_file = main_mod.DATA_DIR, main_mod.WAL_FILE
+        try:
+            main_mod.DATA_DIR = wal_dir
+            main_mod.WAL_FILE = os.path.join(wal_dir, "primary_wal.jsonl")
+            with open(main_mod.WAL_FILE, "wb") as f:
+                f.write(b'{"version": 1, "operation": "PUT", "key": "a", "value": 1}\n')
+                f.write(b'{"version": 2, "operation": "PUT", "key": "b", "value": 2}')
+            main_mod.load_wal_from_disk()
+            self.assertEqual(main_mod.current_version, 2)
+
+            main_mod.append_wal_to_disk({"version": 3, "operation": "PUT", "key": "c", "value": 3})
+            main_mod.load_wal_from_disk()
+            self.assertEqual(main_mod.current_version, 3)
+        finally:
+            main_mod.DATA_DIR, main_mod.WAL_FILE = orig_data_dir, orig_wal_file
+            main_mod.load_wal_from_disk()
+            shutil.rmtree(wal_dir, ignore_errors=True)
+
     def test_13_entry_id_and_async_queue_coalescing_prevent_split_brain(self):
         v_before = httpx.get(f"{self.primary_url}/api/v1/health", timeout=2.0).json()[
             "current_version"
