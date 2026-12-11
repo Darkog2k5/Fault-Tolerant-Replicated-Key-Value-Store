@@ -683,6 +683,15 @@ class TestClientProxyComprehensive(unittest.TestCase):
         after_count = len(self.proxy_app.state.proxy_state.sessions)
         self.assertEqual(before_count, after_count)
 
+    def test_17_late_write_response_does_not_fabricate_node_version(self):
+        """Phản hồi ghi (v5) về sau khi phiên đã thấy v7: v6 của client khác có thể đã đè khóa này."""
+        session = proxy_mod.SessionState("late-write")
+        session.update_on_read("other", {"node_version": 7, "version": 3, "value": "x", "found": True})
+        session.update_on_write("k", "A", 5, "PUT")
+        self.assertIsNone(session.get_valid_cached("k"))
+        session.update_on_write("k", "B", 8, "PUT")
+        self.assertEqual(session.get_valid_cached("k")["value"], "B")
+
     def test_16_write_timeout_is_504_unknown_and_unreachable_is_503(self):
         state = self.proxy_app.state.proxy_state
         headers = {"X-Session-ID": "timeout-session"}

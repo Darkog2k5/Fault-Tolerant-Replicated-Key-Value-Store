@@ -228,7 +228,8 @@ class SessionState:
                 {
                     "value": None if is_deleted else value,
                     "version": version,
-                    "node_version": max(self.required_version, version),
+                    # Chỉ biết giá trị này đúng tại `version`; phiên có thể đã thấy version cao hơn.
+                    "node_version": version,
                     "found": not is_deleted,
                     "deleted": is_deleted,
                     "cached_at": now,
