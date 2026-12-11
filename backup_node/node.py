@@ -43,6 +43,8 @@ class BackupNode:
 
         self.current_version = 0
         self.storage: dict[str, dict[str, Any]] = {}
+        # entry_id của từng version đã commit, để nhận ra Primary có lịch sử khác.
+        self._committed_ids: dict[int, str | None] = {}
         self.pending: dict[int, dict[str, Any]] = {}
         self._pending_received_at: dict[int, float] = {}
         self.is_catching_up = True
@@ -98,6 +100,7 @@ class BackupNode:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.current_version = 0
         self.storage.clear()
+        self._committed_ids.clear()
         self.pending.clear()
         self._pending_received_at.clear()
         if not self.wal_file.exists():
@@ -228,6 +231,7 @@ class BackupNode:
             os.fsync(file.fileno())
 
     def _apply_to_storage(self, entry: dict[str, Any]) -> None:
+        self._committed_ids[entry["version"]] = entry.get("entry_id")
         deleted = entry["operation"] == "DELETE"
         self.storage[entry["key"]] = {
             "value": None if deleted else entry.get("value"),
@@ -326,6 +330,11 @@ class BackupNode:
             self._pending_received_at.pop(ver, None)
         return "OK"
 
+    def _committed_id_differs(self, version: int, entry_id: str | None) -> bool:
+        """True khi version đã commit mang entry_id khác; thiếu ID (WAL cũ) thì coi như khớp."""
+        committed = self._committed_ids.get(version)
+        return entry_id is not None and committed is not None and committed != entry_id
+
     async def replicate(self, payload: dict[str, Any]) -> tuple[bool, str | None, int]:
         """Chuẩn bị một bản ghi; trả về ACK hoặc lý do NACK cùng version hiện tại."""
         if self.fault_replicate_delay_ms > 0:
@@ -370,9 +379,20 @@ class BackupNode:
                 )
                 if result == "OK":
                     if version <= self.current_version:
+                        # Có thể chỉ là gói đến muộn của lần ghi đã huỷ, nên NACK mà không đánh dấu phân kỳ.
+                        if self._committed_id_differs(version, entry.get("entry_id")):
+                            self.log("PREPARE", f"Từ chối version={version}: đã commit entry_id khác")
+                            return False, "ENTRY_MISMATCH", self.current_version
                         self.log("PREPARE", f"Đã nhận bản ghi trùng version={version}")
                         return True, None, self.current_version
                     if version == self.current_version + 1:
+                        # prev_entry_id là bản ghi Primary đã commit: khác nghĩa là hai lịch sử khác nhau.
+                        if self._committed_id_differs(version - 1, entry.get("prev_entry_id")):
+                            self._mark_diverged_locked(
+                                f"prev_entry_id của version={version} khác bản ghi đã commit "
+                                f"ở version={version - 1}; giữ nguyên dữ liệu cục bộ"
+                            )
+                            return False, "DIVERGED", self.current_version
                         self.pending[version] = entry
                         self._pending_received_at[version] = time.monotonic()
                         if commit_version >= version:

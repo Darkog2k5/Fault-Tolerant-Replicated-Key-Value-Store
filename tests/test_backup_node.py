@@ -780,6 +780,49 @@ def test_prev_entry_id_discards_stale_pending_even_during_async_write(tmp_path):
         assert primary.catchup_calls == 1
 
 
+def test_duplicate_version_with_other_entry_id_is_not_acked(tmp_path):
+    """Bản ghi trùng chỉ được ACK khi đúng lần ghi đã commit, kể cả sau khi nạp lại từ WAL."""
+    primary = FakePrimary()
+    with open_client(make_node(tmp_path, primary)) as client:
+        start_alive(client, primary)
+        client.post("/api/v1/replicate", json=body(1, 1, "old", entry_id="id-1"))
+        again = client.post("/api/v1/replicate", json=body(1, 1, "old", entry_id="id-1"))
+        assert again.status_code == 200
+        primary.entries = [make_entry(1, value="old", entry_id="id-1")]
+
+    with open_client(make_node(tmp_path, primary)) as client:
+        start_alive(client, primary)
+        other = client.post("/api/v1/replicate", json=body(1, 0, "new", entry_id="id-X"))
+        assert other.status_code == 503
+        assert other.json()["reason"] == "ENTRY_MISMATCH"
+        state = client.get("/api/v1/debug/state").json()
+        assert state["diverged"] is False
+        assert client.get("/api/v1/read/k").json()["value"] == "old"
+
+
+def test_next_version_on_top_of_other_history_marks_diverged(tmp_path):
+    primary = FakePrimary()
+    with open_client(make_node(tmp_path, primary)) as client:
+        start_alive(client, primary)
+        client.post("/api/v1/replicate", json=body(1, 1, "old", entry_id="id-1"))
+        result = client.post(
+            "/api/v1/replicate",
+            json=body(2, 2, "new", entry_id="id-2", prev_entry_id="id-X"),
+        )
+        assert result.status_code == 503
+        assert result.json()["reason"] == "DIVERGED"
+        state = client.get("/api/v1/debug/state").json()
+        assert state["diverged"] is True and state["current_version"] == 1
+
+
+def test_fault_injection_endpoint_is_disabled_by_default(tmp_path):
+    primary = FakePrimary()
+    with open_client(make_node(tmp_path, primary)) as client:
+        response = client.post("/api/v1/debug/faults", json={"fail_read": True})
+        assert response.status_code == 403
+        assert client.get("/api/v1/debug/state").json()["faults"]["fail_read"] is False
+
+
 def test_concurrent_gap_detections_share_one_catchup_call(tmp_path):
     primary = FakePrimary(delay=0.05)
     with open_client(make_node(tmp_path, primary)) as client:

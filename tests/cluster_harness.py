@@ -121,6 +121,7 @@ class Cluster:
                     "SYNC_INTERVAL": "5.0",
                     "CATCHUP_DELAY_MS": "0",
                     "PENDING_TTL": "3.0",
+                    "ENABLE_FAULT_INJECTION": "1",
                 }
             )
         env.update(extra_env)

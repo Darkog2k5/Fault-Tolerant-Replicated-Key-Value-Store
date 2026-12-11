@@ -156,8 +156,8 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
      - Nếu thiếu bất kỳ version nào (`GAP`) hoặc lệch danh tính (`STALE`): **không commit dở dang**, hủy tiền tố không hợp lệ và chuyển sang `/catch-up`.
      - Chỉ khi toàn bộ tiền tố hợp lệ mới ghi xuống `backup_wal.jsonl` (qua `run_in_executor` + `os.fsync()`) và cập nhật `storage` + `current_version`.
   2. **Bước 2:** Kiểm tra `incoming_v` so với `current_version`:
-     - `incoming_v <= current_version`: Bản ghi trùng lặp → Bỏ qua và trả `ACK`.
-     - `incoming_v == current_version + 1`: Đặt vào `pending[incoming_v]` (ghi đè pending rác cũ nếu có). Nếu `commit_version >= incoming_v` (`ASYNC`), commit luôn xuống WAL (qua `run_in_executor`) và `storage`. Trả `ACK`.
+     - `incoming_v <= current_version`: Bản ghi trùng lặp → Bỏ qua và trả `ACK`. Nếu `entry_id` khác bản đã commit ở version đó → trả `503 NACK` với `ENTRY_MISMATCH` (không đánh dấu phân kỳ, vì có thể chỉ là gói đến muộn của lần ghi đã huỷ).
+     - `incoming_v == current_version + 1`: Nếu `prev_entry_id` khác `entry_id` đã commit ở `current_version` thì hai bên có lịch sử khác nhau → đánh dấu `diverged`, trả `503 NACK` với `DIVERGED`. Ngược lại đặt vào `pending[incoming_v]` (ghi đè pending rác cũ nếu có). Nếu `commit_version >= incoming_v` (`ASYNC`), commit luôn xuống WAL (qua `run_in_executor`) và `storage`. Trả `ACK`.
      - `incoming_v > current_version + 1` (Gap): Gọi `GET /api/v1/catch-up?from_version={current_version}` ở ngoài Lock mạng (chờ tối đa `REPLICATE_CATCHUP_DEADLINE`, mặc định 1.5s), nạp bù theo lô (`_append_batch` qua `run_in_executor`), xử lý `entry` hiện tại rồi trả `ACK`.
   3. Nếu không lấp được gap hoặc Backup đã phân kỳ (`DIVERGED`), trả `503 NACK`.
 
@@ -174,7 +174,7 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
     {
       "status": "NACK",
       "node_id": "backup-1",
-      "reason": "GAP_NOT_FILLED",   // "GAP_NOT_FILLED", "CATCHING_UP", "DIVERGED", "FAULT_INJECTED"
+      "reason": "GAP_NOT_FILLED",   // "GAP_NOT_FILLED", "CATCHING_UP", "DIVERGED", "ENTRY_MISMATCH", "FAULT_INJECTED"
       "current_version": 7
     }
 
@@ -205,7 +205,7 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
 * Backup kiểm tra `GET /api/v1/health` của Primary theo chu kỳ `SYNC_INTERVAL` (mặc định 5 giây) và tự catch-up nếu bị tụt hậu.
 * Các endpoint debug (không thuộc đường dữ liệu client):
   * `GET /api/v1/debug/state`: trả `status`, `current_version`, `pending`, `key_count`, `wal_path`, `diverged`, `last_catchup`, `faults`, `storage` (tối đa 50 khóa gần nhất).
-  * `POST /api/v1/debug/faults`: cấu hình động `replicate_delay_ms`, `read_delay_ms`, `fail_replicate`, `fail_read` phục vụ kiểm thử E2E và Demo Dashboard.
+  * `POST /api/v1/debug/faults`: cấu hình động `replicate_delay_ms`, `read_delay_ms`, `fail_replicate`, `fail_read` phục vụ kiểm thử E2E và Demo Dashboard. Chỉ hoạt động khi Backup chạy với `ENABLE_FAULT_INJECTION=1`; mặc định trả `403 FAULT_INJECTION_DISABLED`.
   * `POST /api/v1/debug/catchup`: kích hoạt catch-up ngay lập tức (hữu ích khi demo).
 
 ---
@@ -225,7 +225,7 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
 
 ### 4.2. Quy tắc Nhất quán, Local Cache (TTL + LRU) & Failover
 1. **Theo dõi Phiên:** Duy trì `last_written_version`, `last_read_version` và `local_cache` (LRU tối đa `CACHE_MAX_SIZE`, mỗi mục lưu `value`, `version`, `node_version`, `deleted`, `cached_at`).
-2. **Khi Ghi (`PUT` / `DELETE`):** Gửi lên Primary. Nếu `200 OK`, cập nhật `last_written_version`, ghi write-through vào `local_cache` (bao gồm Tombstone khi `DELETE`). Chỉ khi `version == prev_required_version + 1` (không có ghi ngoài xen giữa) thì các mục cache khác còn hạn mới được nâng `node_version = version`; ngược lại giữ nguyên `node_version` cũ.
+2. **Khi Ghi (`PUT` / `DELETE`):** Gửi lên Primary. Nếu `200 OK`, cập nhật `last_written_version`, ghi write-through vào `local_cache` (bao gồm Tombstone khi `DELETE`) với `node_version = version` của chính lệnh ghi đó. Chỉ khi `version == prev_required_version + 1` (không có ghi ngoài xen giữa) thì các mục cache khác còn hạn mới được nâng `node_version = version`; ngược lại giữ nguyên `node_version` cũ.
    * `503 PRIMARY_UNREACHABLE`: không kết nối được Primary, lệnh ghi chắc chắn chưa được nhận.
    * `504 WRITE_OUTCOME_UNKNOWN`: đã gửi nhưng mất phản hồi (quá `WRITE_TIMEOUT`); Primary có thể đã commit. Phiên không ghi nhận version này nên RYW không bao phủ lệnh ghi đó; Client cần đọc lại để xác minh.
    * Không gửi `X-Session-ID`/`session_id` thì mọi request dùng chung phiên `"default"`. Phiên bị loại do vượt `MAX_SESSIONS` mất đảm bảo nhất quán và bắt đầu lại từ 0.

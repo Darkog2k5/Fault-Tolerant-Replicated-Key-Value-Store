@@ -32,6 +32,7 @@ services:
       - PRIMARY_URL=http://primary:8000
       - DATA_DIR=/app/data
       - CATCHUP_DELAY_MS=${CATCHUP_DELAY_MS:-0}
+      - ENABLE_FAULT_INJECTION=1  # cho Demo Dashboard
     volumes:
       - backup1_data:/app/data
     healthcheck:
@@ -56,6 +57,7 @@ services:
       - PRIMARY_URL=http://primary:8000
       - DATA_DIR=/app/data
       - CATCHUP_DELAY_MS=${CATCHUP_DELAY_MS:-0}
+      - ENABLE_FAULT_INJECTION=1  # cho Demo Dashboard
     volumes:
       - backup2_data:/app/data
     healthcheck:

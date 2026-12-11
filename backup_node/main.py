@@ -12,6 +12,7 @@ from config import (
     CATCHUP_DELAY_MS,
     CATCHUP_HTTP_TIMEOUT,
     DATA_DIR,
+    ENABLE_FAULT_INJECTION,
     NODE_ID,
     PORT,
     PRIMARY_FAILURES_BEFORE_DEGRADED,
@@ -137,6 +138,8 @@ def create_app(node: BackupNode | None = None) -> FastAPI:
 
     @app.post("/api/v1/debug/faults")
     async def configure_faults(request: FaultConfigRequest):
+        if not ENABLE_FAULT_INJECTION:
+            raise HTTPException(status_code=403, detail="FAULT_INJECTION_DISABLED")
         faults = await backup.set_faults(
             replicate_delay_ms=request.replicate_delay_ms,
             read_delay_ms=request.read_delay_ms,
