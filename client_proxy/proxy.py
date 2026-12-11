@@ -7,6 +7,7 @@ bọc ngoài thư viện để hỗ trợ gọi qua REST / Docker Compose / các
 """
 
 import os
+import string
 import sys
 import asyncio
 import importlib.util
@@ -14,6 +15,7 @@ from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional, List, Dict, Any
+from urllib.parse import quote
 
 import httpx
 import uvicorn
@@ -61,6 +63,11 @@ last_read_version: int = 0
 local_cache: Dict[str, Dict[str, Any]] = {}
 
 
+def _header_safe(text: str) -> str:
+    """HTTP header chỉ nhận ASCII in được; session_id tiếng Việt hay có xuống dòng phải mã hoá."""
+    return quote(text, safe=string.punctuation + " ")
+
+
 class ProxyState:
     """Quản lý cấu hình, kết nối HTTP dùng chung và các phiên SmartKVClient theo cơ chế LRU."""
 
@@ -104,6 +111,7 @@ class ProxyState:
         )
 
         self._rr_index: int = 0
+        self._down_until: Dict[str, float] = {}
         self.lock = asyncio.Lock()
         self.client: Optional[httpx.AsyncClient] = None
         self.stats: Dict[str, int] = _init_stats()
@@ -172,6 +180,7 @@ class ProxyState:
         kv.stats = self.stats
         kv._lock = self.lock
         kv._rr_index = self._rr_index
+        kv._down_until = self._down_until
         return kv
 
     def reset_all(self) -> None:
@@ -194,6 +203,7 @@ class ProxyState:
             last_read_version = 0
             local_cache.clear()
         self._rr_index = 0
+        self._down_until.clear()
         self.stats = _init_stats()
 
 
@@ -400,7 +410,7 @@ def create_proxy_app(
         async with state.lock:
             state.sync_to_globals_if_default(session)
 
-        response.headers["X-Session-ID"] = eff_sid
+        response.headers["X-Session-ID"] = _header_safe(eff_sid)
         response.headers["X-Written-Version"] = str(int(data.get("version", 0)))
         return data
 
@@ -436,7 +446,7 @@ def create_proxy_app(
                 state._rr_index = kv._rr_index
                 state.sync_to_globals_if_default(session)
 
-        response.headers["X-Session-ID"] = meta.session_id
+        response.headers["X-Session-ID"] = _header_safe(meta.session_id)
         response.headers["X-Proxy-Source"] = meta.source
         response.headers["X-Proxy-Node"] = meta.node
         response.headers["X-Required-Version"] = str(meta.required_version)

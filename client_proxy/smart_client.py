@@ -63,6 +63,14 @@ def _normalize_url(url: str) -> str:
     return (url or "").strip().rstrip("/")
 
 
+def encode_key(key: str) -> str:
+    """Mã hoá khóa vào URL; đoạn "." / ".." phải mã hoá, nếu không httpx rút gọn thành đường dẫn khác."""
+    return "/".join(
+        seg.replace(".", "%2E") if seg in (".", "..") else quote(seg, safe="")
+        for seg in key.split("/")
+    )
+
+
 def _extract_error_detail(resp: httpx.Response) -> Any:
     try:
         body = resp.json()
@@ -332,7 +340,36 @@ class SessionState:
         }
 
 
-class AsyncSmartKVClient:
+# Backup vừa timeout/mất kết nối bị xếp cuối hàng trong khoảng này, để không phải chờ timeout ở mọi lần đọc.
+# shortcut: hằng số cố định, đổi sang cấu hình/backoff khi cụm có nhiều Backup hơn.
+BACKUP_COOLDOWN = 5.0
+
+
+class _ReplicaRouting:
+    """Chọn thứ tự node để đọc, dùng chung cho bản đồng bộ và bất đồng bộ."""
+
+    primary_url: str
+    backup_urls: List[str]
+    _rr_index: int
+    _down_until: Dict[str, float]
+
+    def _read_targets(self) -> Tuple[List[Tuple[str, str]], List[str]]:
+        """Backup khoẻ (Round-Robin) -> Primary -> Backup đang nghỉ. Trả thêm danh sách Backup đang nghỉ."""
+        n = len(self.backup_urls)
+        ordered = [self.backup_urls[(self._rr_index + i) % n] for i in range(n)]
+        self._rr_index = (self._rr_index + 1) % n if n else 0
+        now = time.monotonic()
+        down = [u for u in ordered if self._down_until.get(u, 0.0) > now]
+        targets = [("backup", u) for u in ordered if u not in down]
+        targets.append(("primary", self.primary_url))
+        targets.extend(("backup", u) for u in down)
+        return targets, down
+
+    def _mark_down(self, url: str) -> None:
+        self._down_until[url] = time.monotonic() + BACKUP_COOLDOWN
+
+
+class AsyncSmartKVClient(_ReplicaRouting):
     """
     Thư viện Client-Side Middleware bất đồng bộ (Fig. 3-10).
 
@@ -370,6 +407,7 @@ class AsyncSmartKVClient:
         )
         self.stats: Dict[str, int] = _init_stats()
         self._rr_index: int = 0
+        self._down_until: Dict[str, float] = {}
         self._lock = asyncio.Lock()
         self._http_client: Optional[httpx.AsyncClient] = http_client
         self._owns_client: bool = http_client is None
@@ -394,14 +432,6 @@ class AsyncSmartKVClient:
             await self._http_client.aclose()
         if self._owns_client:
             self._http_client = None
-
-    def _next_ordered_backups(self) -> List[str]:
-        n = len(self.backup_urls)
-        if n == 0:
-            return []
-        start = self._rr_index % n
-        self._rr_index = (self._rr_index + 1) % n
-        return [self.backup_urls[(start + i) % n] for i in range(n)]
 
     async def put(
         self,
@@ -508,87 +538,56 @@ class AsyncSmartKVClient:
                     )
                     return cached, meta
 
-            ordered_backups = self._next_ordered_backups()
+            targets, resting = self._read_targets()
 
-        encoded_key = quote(key, safe="/")
+        encoded_key = encode_key(key)
         client = await self._get_client()
         stale_detected = False
-        failover_count = 0
+        failover_count = len(resting)
 
-        # Bước 1: Thử đọc tuần tự qua các Backup theo thứ tự Round-Robin
-        for backup_url in ordered_backups:
+        # Bước 1 & 2: Backup khoẻ theo Round-Robin, rồi Primary, cuối cùng là Backup vừa hỏng
+        for source, url in targets:
+            if source == "primary":
+                self.stats["primary_fallbacks"] += 1
             try:
-                b_resp = await client.get(
-                    f"{backup_url}/api/v1/read/{encoded_key}",
-                    timeout=self.read_timeout,
+                resp = await client.get(
+                    f"{url}/api/v1/read/{encoded_key}", timeout=self.read_timeout
                 )
-            except Exception:
-                failover_count += 1
-                self.stats["backup_failovers"] += 1
+                data = resp.json() if resp.status_code == 200 else None
+            except Exception as e:
+                data = None
+                if source == "backup" and isinstance(e, httpx.TransportError):
+                    self._mark_down(url)
+
+            if data is None:
+                if source == "backup":
+                    self.stats["backup_failovers"] += 1
+                    if url not in resting:
+                        failover_count += 1
                 continue
+            self._down_until.pop(url, None)
 
-            if b_resp.status_code != 200:
-                failover_count += 1
-                self.stats["backup_failovers"] += 1
-                continue
-
-            b_data = b_resp.json()
-            b_node_version = int(b_data.get("node_version", 0))
-
-            if b_node_version < required_version:
+            if int(data.get("node_version", 0)) < required_version:
                 stale_detected = True
                 self.stats["stale_rejections"] += 1
                 continue
 
             async with self._lock:
-                self.session.update_on_read(key, b_data)
-                self.stats["backup_hits"] += 1
+                self.session.update_on_read(key, data)
+                self.stats[f"{source}_hits"] += 1
 
             dt_ms = (time.perf_counter() - t0) * 1000.0
             meta = ReadMetadata(
                 session_id=self.session.session_id,
-                source="backup",
-                node=str(b_data.get("node_id", backup_url)),
+                source=source,
+                node=str(data.get("node_id", url)),
                 required_version=required_version,
                 stale_rejected=stale_detected,
                 failover_count=failover_count,
                 cache_hit=False,
                 latency_ms=dt_ms,
             )
-            return b_data, meta
-
-        # Bước 2: Fallback đọc trực tiếp từ Primary Node
-        self.stats["primary_fallbacks"] += 1
-        try:
-            p_resp = await client.get(
-                f"{self.primary_url}/api/v1/read/{encoded_key}",
-                timeout=self.read_timeout,
-            )
-            if p_resp.status_code == 200:
-                p_data = p_resp.json()
-                p_node_version = int(p_data.get("node_version", 0))
-                if p_node_version >= required_version:
-                    async with self._lock:
-                        self.session.update_on_read(key, p_data)
-                        self.stats["primary_hits"] += 1
-
-                    dt_ms = (time.perf_counter() - t0) * 1000.0
-                    meta = ReadMetadata(
-                        session_id=self.session.session_id,
-                        source="primary",
-                        node=str(p_data.get("node_id", "primary")),
-                        required_version=required_version,
-                        stale_rejected=stale_detected,
-                        failover_count=failover_count,
-                        cache_hit=False,
-                        latency_ms=dt_ms,
-                    )
-                    return p_data, meta
-                else:
-                    stale_detected = True
-                    self.stats["stale_rejections"] += 1
-        except Exception:
-            pass
+            return data, meta
 
         # Bước 3: Fallback từ local_cache CHỈ KHI dữ liệu còn hạn TTL VÀ đạt chuẩn node_version >= required_version
         # (Tuyệt đối KHÔNG giả mạo node_version cho dữ liệu cũ!)
@@ -650,7 +649,7 @@ class AsyncSmartKVClient:
         }
 
 
-class SmartKVClient:
+class SmartKVClient(_ReplicaRouting):
     """
     Thư viện Client-Side Middleware đồng bộ (Fig. 3-10) cho các ứng dụng Python thông thường.
 
@@ -687,6 +686,7 @@ class SmartKVClient:
         )
         self.stats: Dict[str, int] = _init_stats()
         self._rr_index: int = 0
+        self._down_until: Dict[str, float] = {}
         self._client = httpx.Client(trust_env=False)
 
     def __enter__(self) -> "SmartKVClient":
@@ -697,14 +697,6 @@ class SmartKVClient:
 
     def close(self) -> None:
         self._client.close()
-
-    def _next_ordered_backups(self) -> List[str]:
-        n = len(self.backup_urls)
-        if n == 0:
-            return []
-        start = self._rr_index % n
-        self._rr_index = (self._rr_index + 1) % n
-        return [self.backup_urls[(start + i) % n] for i in range(n)]
 
     def put(
         self,
@@ -799,73 +791,50 @@ class SmartKVClient:
                     latency_ms=dt_ms,
                 )
 
-        ordered_backups = self._next_ordered_backups()
-        encoded_key = quote(key, safe="/")
+        targets, resting = self._read_targets()
+        encoded_key = encode_key(key)
         stale_detected = False
-        failover_count = 0
+        failover_count = len(resting)
 
-        for backup_url in ordered_backups:
+        for source, url in targets:
+            if source == "primary":
+                self.stats["primary_fallbacks"] += 1
             try:
-                b_resp = self._client.get(
-                    f"{backup_url}/api/v1/read/{encoded_key}",
-                    timeout=self.read_timeout,
+                resp = self._client.get(
+                    f"{url}/api/v1/read/{encoded_key}", timeout=self.read_timeout
                 )
-            except Exception:
-                failover_count += 1
-                self.stats["backup_failovers"] += 1
-                continue
+                data = resp.json() if resp.status_code == 200 else None
+            except Exception as e:
+                data = None
+                if source == "backup" and isinstance(e, httpx.TransportError):
+                    self._mark_down(url)
 
-            if b_resp.status_code != 200:
-                failover_count += 1
-                self.stats["backup_failovers"] += 1
+            if data is None:
+                if source == "backup":
+                    self.stats["backup_failovers"] += 1
+                    if url not in resting:
+                        failover_count += 1
                 continue
+            self._down_until.pop(url, None)
 
-            b_data = b_resp.json()
-            if int(b_data.get("node_version", 0)) < required_version:
+            if int(data.get("node_version", 0)) < required_version:
                 stale_detected = True
                 self.stats["stale_rejections"] += 1
                 continue
 
-            self.session.update_on_read(key, b_data)
-            self.stats["backup_hits"] += 1
+            self.session.update_on_read(key, data)
+            self.stats[f"{source}_hits"] += 1
             dt_ms = (time.perf_counter() - t0) * 1000.0
-            return b_data, ReadMetadata(
+            return data, ReadMetadata(
                 session_id=self.session.session_id,
-                source="backup",
-                node=str(b_data.get("node_id", backup_url)),
+                source=source,
+                node=str(data.get("node_id", url)),
                 required_version=required_version,
                 stale_rejected=stale_detected,
                 failover_count=failover_count,
                 cache_hit=False,
                 latency_ms=dt_ms,
             )
-
-        self.stats["primary_fallbacks"] += 1
-        try:
-            p_resp = self._client.get(
-                f"{self.primary_url}/api/v1/read/{encoded_key}",
-                timeout=self.read_timeout,
-            )
-            if p_resp.status_code == 200:
-                p_data = p_resp.json()
-                if int(p_data.get("node_version", 0)) >= required_version:
-                    self.session.update_on_read(key, p_data)
-                    self.stats["primary_hits"] += 1
-                    dt_ms = (time.perf_counter() - t0) * 1000.0
-                    return p_data, ReadMetadata(
-                        session_id=self.session.session_id,
-                        source="primary",
-                        node=str(p_data.get("node_id", "primary")),
-                        required_version=required_version,
-                        stale_rejected=stale_detected,
-                        failover_count=failover_count,
-                        cache_hit=False,
-                        latency_ms=dt_ms,
-                    )
-                stale_detected = True
-                self.stats["stale_rejections"] += 1
-        except Exception:
-            pass
 
         cached = self.session.get_valid_cached(key, required_version)
         if cached is not None:

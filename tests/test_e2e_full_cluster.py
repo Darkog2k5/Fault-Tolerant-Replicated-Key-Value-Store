@@ -484,7 +484,8 @@ def test_e2e_07_timeout_failover_and_primary_down_read_availability(full_cluster
         headers=h,
         json={"operation": "PUT", "key": "fail_w", "value": "no", "consistency": "SYNC"},
     )
-    assert w_down.status_code == 503
+    # 504 khi kết nối keep-alive cũ đứt giữa chừng: client không biết Primary đã ghi hay chưa
+    assert w_down.status_code in (503, 504)
 
     r_ha = full_cluster.request(
         "proxy",

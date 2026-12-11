@@ -4,6 +4,7 @@ Mỗi bài kiểm thử tự khởi tạo dữ liệu sạch từ version=0 (có
 bằng `pytest tests/test_proxy_comprehensive.py -k <tên_test>` hoặc đảo thứ tự tuỳ ý).
 """
 
+import asyncio
 import os
 import sys
 import time
@@ -730,6 +731,56 @@ class TestClientProxyComprehensive(unittest.TestCase):
             with self.assertRaises(proxy_mod.SmartClientError) as ctx:
                 kv.put("k", 1)
             self.assertEqual(ctx.exception.status_code, 503)
+
+    def test_18_dead_backup_costs_one_timeout_then_rests(self):
+        """Backup timeout chỉ làm chậm một lần đọc; các lần sau bỏ qua nó, và vẫn dùng nó khi hết cách."""
+        calls = []
+        alive = {"b2": True, "p": True}
+
+        def handler(request):
+            host = request.url.host
+            calls.append(host)
+            if host == "b1" or not alive[host]:
+                raise httpx.ReadTimeout("treo", request=request)
+            return httpx.Response(200, json={"node_id": host, "value": 1, "version": 1, "node_version": 1, "found": True})
+
+        with proxy_mod.SmartKVClient("http://p", ["http://b1", "http://b2"]) as kv:
+            kv._client = httpx.Client(transport=httpx.MockTransport(handler))
+            for _ in range(6):
+                data, meta = kv.get_with_meta("k", bypass_cache=True)
+                self.assertEqual((data["node_id"], meta.failover_count), ("b2", 1))
+            self.assertEqual(calls.count("b1"), 1)
+
+            alive.update(b2=False, p=False)
+            kv.session.reset()
+            calls.clear()
+            with self.assertRaises(proxy_mod.SmartClientError):
+                kv.get("k", bypass_cache=True)
+            self.assertEqual(calls, ["b2", "p", "b1"])
+
+        async def run():
+            calls.clear()
+            alive.update(b2=True, p=True)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                kv = proxy_mod.AsyncSmartKVClient("http://p", ["http://b1", "http://b2"], http_client=http)
+                for _ in range(6):
+                    _, meta = await kv.get_with_meta("k", bypass_cache=True)
+                    self.assertEqual((meta.node, meta.failover_count), ("b2", 1))
+                self.assertEqual(calls.count("b1"), 1)
+                kv._down_until["http://b1"] = 0.0  # hết thời gian nghỉ thì thử lại
+                await kv.get_with_meta("k", bypass_cache=True)
+                await kv.get_with_meta("k", bypass_cache=True)
+                self.assertEqual(calls.count("b1"), 2)
+
+        asyncio.run(run())
+
+    def test_19_dot_segment_key_and_non_ascii_session(self):
+        """Khóa chứa ".." không được đọc sang API khác; session_id tiếng Việt không được gây lỗi 500."""
+        r = httpx.get(f"{self.proxy_url}/api/v1/read/..%2Fhealth", timeout=5.0)
+        self.assertEqual((r.status_code, r.json()["key"]), (200, "../health"))
+        for sid in ("tr%E1%BA%A7n", "a%0Ab"):
+            r = httpx.get(f"{self.proxy_url}/api/v1/read/x?session_id={sid}", timeout=5.0)
+            self.assertEqual((r.status_code, r.headers["X-Session-ID"]), (200, sid))
 
 
 if __name__ == "__main__":
