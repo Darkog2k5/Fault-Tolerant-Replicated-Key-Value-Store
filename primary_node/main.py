@@ -152,10 +152,17 @@ def load_wal_from_disk():
 def append_wal_to_disk(entry: Dict[str, Any]):
     """Ghi bền vững 1 bản ghi xuống đĩa (Append-only JSONL + fsync)."""
     os.makedirs(DATA_DIR, exist_ok=True)
-    with open(WAL_FILE, "a", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
+    data = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+    with open(WAL_FILE, "ab", buffering=0) as f:
+        start = f.tell()
+        try:
+            if f.write(data) != len(data):
+                raise OSError("Ghi WAL không đủ byte (đĩa đầy?)")
+            os.fsync(f.fileno())
+        except OSError:
+            # Bỏ phần ghi dở, nếu không bản ghi sau dính vào và làm hỏng WAL ở giữa file.
+            f.truncate(start)
+            raise
 
 
 @asynccontextmanager
@@ -199,6 +206,14 @@ async def handle_write(req: WriteRequest):
         raise HTTPException(status_code=400, detail="Key không được để trống")
     if op == "PUT" and req.value is None:
         raise HTTPException(status_code=400, detail="Thao tác PUT bắt buộc phải có value")
+
+    try:
+        # NaN/Infinity hay surrogate lẻ mà lọt vào log thì /catch-up lỗi 500 mãi mãi.
+        json.dumps([req.key, req.value], ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, RecursionError) as e:
+        raise HTTPException(
+            status_code=400, detail=f"Key/value không biểu diễn được bằng JSON chuẩn: {e}"
+        )
 
     mode = (req.consistency or "SYNC").upper()
     if mode not in ("SYNC", "ASYNC", "QUORUM"):

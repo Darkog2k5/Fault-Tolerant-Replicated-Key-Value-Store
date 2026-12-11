@@ -11,6 +11,7 @@ import time
 import shutil
 import tempfile
 import unittest
+import unittest.mock
 from typing import List
 
 import httpx
@@ -568,6 +569,42 @@ class TestPrimaryNodeComprehensive(unittest.TestCase):
             main_mod.append_wal_to_disk({"version": 3, "operation": "PUT", "key": "c", "value": 3})
             main_mod.load_wal_from_disk()
             self.assertEqual(main_mod.current_version, 3)
+        finally:
+            main_mod.DATA_DIR, main_mod.WAL_FILE = orig_data_dir, orig_wal_file
+            main_mod.load_wal_from_disk()
+            shutil.rmtree(wal_dir, ignore_errors=True)
+
+    def test_15_value_that_is_not_standard_json_is_rejected_before_commit(self):
+        """NaN/surrogate lọt vào log từng làm /catch-up lỗi 500 vĩnh viễn."""
+        health = f"{self.primary_url}/api/v1/health"
+        before = httpx.get(health, timeout=2.0).json()["current_version"]
+        for raw in ("NaN", "1e999", '{"a": [Infinity]}', '"\\ud800"'):
+            r = httpx.post(
+                f"{self.primary_url}/api/v1/write",
+                content='{"operation": "PUT", "key": "x", "consistency": "ASYNC", "value": %s}' % raw,
+                headers={"Content-Type": "application/json"},
+                timeout=5.0,
+            )
+            self.assertEqual(r.status_code, 400, raw)
+        self.assertEqual(httpx.get(health, timeout=2.0).json()["current_version"], before)
+        r = httpx.get(f"{self.primary_url}/api/v1/catch-up", params={"from_version": 0}, timeout=5.0)
+        self.assertEqual(r.status_code, 200)
+
+    def test_16_failed_wal_append_leaves_no_partial_record(self):
+        wal_dir = tempfile.mkdtemp(prefix="kv_wal_partial_")
+        orig_data_dir, orig_wal_file = main_mod.DATA_DIR, main_mod.WAL_FILE
+        entry = {"version": 1, "operation": "PUT", "key": "a", "value": 1}
+        try:
+            main_mod.DATA_DIR = wal_dir
+            main_mod.WAL_FILE = os.path.join(wal_dir, "primary_wal.jsonl")
+            with unittest.mock.patch.object(main_mod.os, "fsync", side_effect=OSError("đĩa lỗi")):
+                with self.assertRaises(OSError):
+                    main_mod.append_wal_to_disk(entry)
+            # Ghi lại cùng version sau khi đĩa hồi phục
+            main_mod.append_wal_to_disk(entry)
+            main_mod.append_wal_to_disk({**entry, "version": 2})
+            main_mod.load_wal_from_disk()
+            self.assertEqual(main_mod.current_version, 2)
         finally:
             main_mod.DATA_DIR, main_mod.WAL_FILE = orig_data_dir, orig_wal_file
             main_mod.load_wal_from_disk()
