@@ -43,6 +43,8 @@ class BackupNode:
 
         self.current_version = 0
         self.storage: dict[str, dict[str, Any]] = {}
+        # entry_id của từng version đã commit, để nhận ra Primary có lịch sử khác.
+        self._committed_ids: dict[int, str | None] = {}
         self.pending: dict[int, dict[str, Any]] = {}
         self._pending_received_at: dict[int, float] = {}
         self.is_catching_up = True
@@ -56,6 +58,12 @@ class BackupNode:
             "primary_version": None,
             "last_error": None,
         }
+        # Tuỳ chọn tiêm lỗi / độ trễ phục vụ kiểm thử E2E và Demo Dashboard (mặc định tắt)
+        self.fault_replicate_delay_ms: int = 0
+        self.fault_read_delay_ms: int = 0
+        self.fault_fail_replicate: bool = False
+        self.fault_fail_read: bool = False
+
         self._primary_failures = 0
         self._primary_client = primary_client
         self._owns_primary_client = False
@@ -92,6 +100,7 @@ class BackupNode:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.current_version = 0
         self.storage.clear()
+        self._committed_ids.clear()
         self.pending.clear()
         self._pending_received_at.clear()
         if not self.wal_file.exists():
@@ -193,12 +202,24 @@ class BackupNode:
                 f"Chỉ được ghi version {self.current_version + 1}, "
                 f"không thể ghi {entry['version']}"
             )
+        self._append_wal([entry])
+
+    def _append_wal(self, entries: list[dict[str, Any]]) -> None:
+        """Ghi nối và fsync; lỗi giữa chừng thì cắt phần ghi dở để WAL không hỏng ở giữa."""
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(self._wal_entry(entry), ensure_ascii=False) + "\n"
-        with self.wal_file.open("a", encoding="utf-8", newline="") as file:
-            file.write(line)
-            file.flush()
-            os.fsync(file.fileno())
+        data = "".join(
+            json.dumps(self._wal_entry(entry), ensure_ascii=False) + "\n"
+            for entry in entries
+        ).encode("utf-8")
+        with self.wal_file.open("ab", buffering=0) as file:
+            start = file.tell()
+            try:
+                if file.write(data) != len(data):
+                    raise OSError("ghi WAL không đủ byte (đĩa đầy?)")
+                os.fsync(file.fileno())
+            except OSError:
+                file.truncate(start)
+                raise
 
     def _append_batch(self, entries: list[dict[str, Any]]) -> None:
         if not entries:
@@ -211,17 +232,10 @@ class BackupNode:
                     f"nhận {entry['version']}"
                 )
             expected += 1
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        lines = "".join(
-            json.dumps(self._wal_entry(entry), ensure_ascii=False) + "\n"
-            for entry in entries
-        )
-        with self.wal_file.open("a", encoding="utf-8", newline="") as file:
-            file.write(lines)
-            file.flush()
-            os.fsync(file.fileno())
+        self._append_wal(entries)
 
     def _apply_to_storage(self, entry: dict[str, Any]) -> None:
+        self._committed_ids[entry["version"]] = entry.get("entry_id")
         deleted = entry["operation"] == "DELETE"
         self.storage[entry["key"]] = {
             "value": None if deleted else entry.get("value"),
@@ -229,54 +243,110 @@ class BackupNode:
             "deleted": deleted,
         }
 
-    def _commit_one(self, entry: dict[str, Any]) -> None:
+    async def _commit_one(self, entry: dict[str, Any]) -> None:
         if entry["version"] != self.current_version + 1:
             raise RuntimeError(
                 f"Không thể commit version {entry['version']} sau {self.current_version}"
             )
-        self._append_one(entry)
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, self._append_one, entry)
         self._apply_to_storage(entry)
         self.current_version = entry["version"]
 
-    def _apply_pending_up_to(self, target: int, commit_entry_id: str | None) -> str:
-        """Commit các version liên tục đến target; caller phải giữ lock."""
+    async def _apply_pending_up_to(
+        self,
+        target: int,
+        commit_entry_id: str | None,
+        expected_entry_ids: dict[int, str] | None = None,
+    ) -> str:
+        """
+        Xác thực nguyên tử toàn bộ tiền tố [current_version + 1 .. target] trước khi commit.
+        Nếu thiếu bất kỳ version nào trong khoảng (gap), quá hạn TTL, hoặc không khớp
+        chuỗi entry_id/prev_entry_id -> KHÔNG commit dở dang mà trả GAP/STALE để catch-up từ Primary.
+        Caller phải giữ lock.
+        """
         for version in [version for version in self.pending if version <= self.current_version]:
             self.pending.pop(version, None)
             self._pending_received_at.pop(version, None)
 
-        while self.current_version < target:
-            next_version = self.current_version + 1
-            entry = self.pending.get(next_version)
+        if target <= self.current_version:
+            return "OK"
+
+        # Pha 1: Kiểm tra đầy đủ tiền tố & TTL (không ghi WAL khi chưa xác thực đủ chuỗi)
+        prefix_versions = list(range(self.current_version + 1, target + 1))
+        now = time.monotonic()
+        for ver in prefix_versions:
+            entry = self.pending.get(ver)
             if entry is None:
                 return "GAP"
-            received_at = self._pending_received_at.get(next_version)
-            if (
-                received_at is not None
-                and time.monotonic() - received_at > self.pending_ttl
-            ):
-                self.pending.pop(next_version, None)
-                self._pending_received_at.pop(next_version, None)
+            received_at = self._pending_received_at.get(ver)
+            if received_at is not None and now - received_at > self.pending_ttl:
+                self.pending.pop(ver, None)
+                self._pending_received_at.pop(ver, None)
                 self.log(
                     "GAP",
-                    f"Đã bỏ pending version={next_version} vì chờ quá TTL={self.pending_ttl}s",
+                    f"Đã bỏ pending version={ver} vì chờ quá TTL={self.pending_ttl}s",
                 )
                 return "STALE"
+
+        # Pha 2: Kiểm tra chuỗi danh tính (commit_entry_id + expected_entry_ids + prev_entry_id chain)
+        for ver in reversed(prefix_versions):
+            entry = self.pending[ver]
+            expected_id = None
+            if ver == target and commit_entry_id is not None:
+                expected_id = commit_entry_id
+            elif expected_entry_ids is not None:
+                expected_id = expected_entry_ids.get(ver)
+
             if (
-                next_version == target
-                and commit_entry_id is not None
+                expected_id is not None
                 and entry.get("entry_id") is not None
-                and entry["entry_id"] != commit_entry_id
+                and entry["entry_id"] != expected_id
             ):
-                self.pending.pop(next_version, None)
-                self._pending_received_at.pop(next_version, None)
+                for bad_v in prefix_versions:
+                    self.pending.pop(bad_v, None)
+                    self._pending_received_at.pop(bad_v, None)
+                self.log(
+                    "GAP",
+                    f"Phát hiện entry_id không khớp ở pending version={ver} "
+                    f"(local={entry.get('entry_id')}, expected={expected_id}); huỷ tiền tố pending để catch-up",
+                )
                 return "STALE"
-            self._commit_one(entry)
-            self.pending.pop(next_version, None)
-            self._pending_received_at.pop(next_version, None)
+
+            prev_id = entry.get("prev_entry_id")
+            if prev_id is not None and (ver - 1) in self.pending:
+                prev_entry = self.pending[ver - 1]
+                if prev_entry.get("entry_id") is not None and prev_entry["entry_id"] != prev_id:
+                    for bad_v in prefix_versions:
+                        self.pending.pop(bad_v, None)
+                        self._pending_received_at.pop(bad_v, None)
+                    self.log(
+                        "GAP",
+                        f"Đứt chuỗi prev_entry_id giữa pending[{ver - 1}] và pending[{ver}]; huỷ để catch-up",
+                    )
+                    return "STALE"
+
+        # Pha 3: Toàn bộ tiền tố đã xác thực hợp lệ -> Commit tuần tự xuống WAL và RAM
+        for ver in prefix_versions:
+            entry = self.pending[ver]
+            await self._commit_one(entry)
+            self.pending.pop(ver, None)
+            self._pending_received_at.pop(ver, None)
         return "OK"
+
+    def _committed_id_differs(self, version: int, entry_id: str | None) -> bool:
+        """True khi version đã commit mang entry_id khác; thiếu ID (WAL cũ) thì coi như khớp."""
+        committed = self._committed_ids.get(version)
+        return entry_id is not None and committed is not None and committed != entry_id
 
     async def replicate(self, payload: dict[str, Any]) -> tuple[bool, str | None, int]:
         """Chuẩn bị một bản ghi; trả về ACK hoặc lý do NACK cùng version hiện tại."""
+        if self.fault_replicate_delay_ms > 0:
+            await asyncio.sleep(self.fault_replicate_delay_ms / 1000.0)
+        if self.fault_fail_replicate:
+            async with self.lock:
+                return False, "FAULT_INJECTED", self.current_version
+
         version = payload["version"]
         commit_version = payload["commit_version"]
         entry = {
@@ -293,6 +363,12 @@ class BackupNode:
         }
         if payload.get("entry_id") is not None:
             entry["entry_id"] = payload["entry_id"]
+        if payload.get("prev_entry_id") is not None:
+            entry["prev_entry_id"] = payload["prev_entry_id"]
+
+        expected_ids: dict[int, str] | None = None
+        if payload.get("prev_entry_id") is not None and version > 1:
+            expected_ids = {version - 1: payload["prev_entry_id"]}
 
         catching_up_at_deadline = False
         for attempt in (0, 1):
@@ -300,19 +376,31 @@ class BackupNode:
                 if self.diverged:
                     return False, "DIVERGED", self.current_version
                 target = min(commit_version, version - 1)
-                result = self._apply_pending_up_to(
+                result = await self._apply_pending_up_to(
                     target,
                     payload.get("commit_entry_id") if target == commit_version else None,
+                    expected_entry_ids=expected_ids,
                 )
                 if result == "OK":
                     if version <= self.current_version:
+                        # Có thể chỉ là gói đến muộn của lần ghi đã huỷ, nên NACK mà không đánh dấu phân kỳ.
+                        if self._committed_id_differs(version, entry.get("entry_id")):
+                            self.log("PREPARE", f"Từ chối version={version}: đã commit entry_id khác")
+                            return False, "ENTRY_MISMATCH", self.current_version
                         self.log("PREPARE", f"Đã nhận bản ghi trùng version={version}")
                         return True, None, self.current_version
                     if version == self.current_version + 1:
+                        # prev_entry_id là bản ghi Primary đã commit: khác nghĩa là hai lịch sử khác nhau.
+                        if self._committed_id_differs(version - 1, entry.get("prev_entry_id")):
+                            self._mark_diverged_locked(
+                                f"prev_entry_id của version={version} khác bản ghi đã commit "
+                                f"ở version={version - 1}; giữ nguyên dữ liệu cục bộ"
+                            )
+                            return False, "DIVERGED", self.current_version
                         self.pending[version] = entry
                         self._pending_received_at[version] = time.monotonic()
                         if commit_version >= version:
-                            self._commit_one(self.pending[version])
+                            await self._commit_one(self.pending[version])
                             self.pending.pop(version, None)
                             self._pending_received_at.pop(version, None)
                         self.log("PREPARE", f"Đã nhận version={version}")
@@ -340,7 +428,7 @@ class BackupNode:
             if self.diverged:
                 self.log("COMMIT", f"Bỏ qua commit_version={commit_version} vì Backup đã phân kỳ")
                 return
-            result = self._apply_pending_up_to(commit_version, commit_entry_id)
+            result = await self._apply_pending_up_to(commit_version, commit_entry_id)
             self.log("COMMIT", f"Đã xử lý commit_version={commit_version}, kết quả={result}")
         if result != "OK":
             self._get_or_start_catchup()
@@ -394,7 +482,8 @@ class BackupNode:
             client = await self._get_primary_client()
             response = await client.get(
                 f"{self.primary_url}/api/v1/catch-up",
-                params={"from_version": from_version},
+                # Lấy cả bản ghi cuối đã có để đối chiếu entry_id với Primary.
+                params={"from_version": max(from_version - 1, 0)},
                 timeout=httpx.Timeout(
                     self.catchup_http_timeout, connect=self.connect_timeout
                 ),
@@ -414,10 +503,11 @@ class BackupNode:
                     self.is_catching_up = False
                     self.last_catchup["entries_applied"] = 0
                     return False
-                if primary_version < self.current_version:
+                # So với version lúc gửi: trong khi chờ, Backup có thể vừa commit thêm.
+                if primary_version < from_version:
                     self._mark_diverged_locked(
                         f"Primary báo version={primary_version}, thấp hơn Backup "
-                        f"version={self.current_version}; giữ nguyên dữ liệu cục bộ"
+                        f"version={from_version}; giữ nguyên dữ liệu cục bộ"
                     )
                     self.last_catchup["entries_applied"] = 0
                     return False
@@ -427,6 +517,13 @@ class BackupNode:
                 expected = self.current_version + 1
                 for entry in entries:
                     if entry["version"] <= self.current_version:
+                        if self._committed_id_differs(entry["version"], entry.get("entry_id")):
+                            self._mark_diverged_locked(
+                                f"Primary giữ bản ghi khác ở version={entry['version']}; "
+                                "giữ nguyên dữ liệu cục bộ"
+                            )
+                            self.last_catchup["entries_applied"] = 0
+                            return False
                         continue
                     if entry["version"] != expected:
                         self.log(
@@ -437,7 +534,9 @@ class BackupNode:
                     batch.append(entry)
                     expected += 1
 
-                self._append_batch(batch)
+                if batch:
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(None, self._append_batch, batch)
                 for entry in batch:
                     self._apply_to_storage(entry)
                     self.current_version = entry["version"]
@@ -497,13 +596,14 @@ class BackupNode:
             parsed.append(dict(raw_entry))
         return primary_version, parsed
 
-    async def _record_primary_success(self, primary_version: int) -> bool:
+    async def _record_primary_success(self, primary_version: int, version_at_request: int) -> bool:
         async with self.lock:
             self._primary_failures = 0
-            if primary_version < self.current_version:
+            # So với version lúc gửi: trong khi chờ, Backup có thể vừa commit thêm.
+            if primary_version < version_at_request:
                 self._mark_diverged_locked(
                     f"Primary báo version={primary_version}, thấp hơn Backup "
-                    f"version={self.current_version}; giữ nguyên dữ liệu cục bộ"
+                    f"version={version_at_request}; giữ nguyên dữ liệu cục bộ"
                 )
                 return False
             if self.diverged:
@@ -540,6 +640,7 @@ class BackupNode:
         self.is_catching_up = False
 
     async def probe_primary(self) -> int | None:
+        version_at_request = self.current_version
         try:
             client = await self._get_primary_client()
             response = await client.get(
@@ -555,7 +656,7 @@ class BackupNode:
             version = data["current_version"]
             if version < 0:
                 raise ValueError("current_version âm")
-            await self._record_primary_success(version)
+            await self._record_primary_success(version, version_at_request)
             return version
         except asyncio.CancelledError:
             raise
@@ -636,6 +737,10 @@ class BackupNode:
             }
 
     async def read(self, key: str) -> dict[str, Any]:
+        if self.fault_read_delay_ms > 0:
+            await asyncio.sleep(self.fault_read_delay_ms / 1000.0)
+        if self.fault_fail_read:
+            raise RuntimeError("FAULT_INJECTED_READ")
         async with self.lock:
             if self.is_catching_up:
                 raise RuntimeError("NODE_CATCHING_UP")
@@ -661,6 +766,30 @@ class BackupNode:
                 "deleted": deleted,
             }
 
+    async def set_faults(
+        self,
+        replicate_delay_ms: int | None = None,
+        read_delay_ms: int | None = None,
+        fail_replicate: bool | None = None,
+        fail_read: bool | None = None,
+    ) -> dict[str, Any]:
+        """Cập nhật cấu hình tiêm lỗi động (dùng cho E2E test & Demo Dashboard)."""
+        async with self.lock:
+            if replicate_delay_ms is not None:
+                self.fault_replicate_delay_ms = max(0, int(replicate_delay_ms))
+            if read_delay_ms is not None:
+                self.fault_read_delay_ms = max(0, int(read_delay_ms))
+            if fail_replicate is not None:
+                self.fault_fail_replicate = bool(fail_replicate)
+            if fail_read is not None:
+                self.fault_fail_read = bool(fail_read)
+            return {
+                "replicate_delay_ms": self.fault_replicate_delay_ms,
+                "read_delay_ms": self.fault_read_delay_ms,
+                "fail_replicate": self.fault_fail_replicate,
+                "fail_read": self.fault_fail_read,
+            }
+
     async def debug_state(self) -> dict[str, Any]:
         async with self.lock:
             return {
@@ -671,4 +800,18 @@ class BackupNode:
                 "wal_path": str(self.wal_file),
                 "diverged": self.diverged,
                 "last_catchup": dict(self.last_catchup),
+                "faults": {
+                    "replicate_delay_ms": self.fault_replicate_delay_ms,
+                    "read_delay_ms": self.fault_read_delay_ms,
+                    "fail_replicate": self.fault_fail_replicate,
+                    "fail_read": self.fault_fail_read,
+                },
+                "storage": {
+                    k: {
+                        "value": None if v.get("deleted") else v.get("value"),
+                        "version": v.get("version", 0),
+                        "deleted": bool(v.get("deleted", False)),
+                    }
+                    for k, v in list(self.storage.items())[-50:]
+                },
             }

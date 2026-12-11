@@ -17,3 +17,5 @@ PRIMARY_FAILURES_BEFORE_DEGRADED = int(
 SYNC_INTERVAL = float(os.getenv("SYNC_INTERVAL", "5.0"))
 CATCHUP_DELAY_MS = int(os.getenv("CATCHUP_DELAY_MS", "0"))
 PENDING_TTL = float(os.getenv("PENDING_TTL", "3.0"))
+# Chỉ bật khi kiểm thử/demo: cho phép POST /api/v1/debug/faults làm hỏng node có chủ đích.
+ENABLE_FAULT_INJECTION = os.getenv("ENABLE_FAULT_INJECTION", "0") == "1"

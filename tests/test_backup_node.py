@@ -638,13 +638,13 @@ def test_primary_success_probe_does_not_clear_diverged_flag(tmp_path):
     node.load_wal()
 
     async def record_primary_versions():
-        lower_version_result = await node._record_primary_success(primary.version)
+        lower_version_result = await node._record_primary_success(primary.version, node.current_version)
         primary.entries = [
             make_entry(1, value="primary"),
             make_entry(2, value="new-primary-entry"),
         ]
         catchup_result = await node._perform_catchup()
-        current_version_result = await node._record_primary_success(primary.version)
+        current_version_result = await node._record_primary_success(primary.version, node.current_version)
         return lower_version_result, catchup_result, current_version_result
 
     before_wal = node.wal_file.read_bytes()
@@ -753,6 +753,76 @@ def test_empty_key_read_is_rejected_like_primary(tmp_path):
             assert response.json() == {"detail": "Key không được để trống"}
 
 
+def test_prev_entry_id_discards_stale_pending_even_during_async_write(tmp_path):
+    """Ngay cả khi gói tiếp theo là ASYNC (commit_version == version), prev_entry_id vẫn chặn Split-Brain."""
+    primary = FakePrimary()
+    with open_client(make_node(tmp_path, primary, pending_ttl=60.0)) as client:
+        start_alive(client, primary)
+        primary.entries = [make_entry(1, value="authoritative-B", entry_id="id-B")]
+        # Backup đang giữ pending[1] bị huỷ (chưa hết TTL)
+        client.post("/api/v1/replicate", json=body(1, 0, "aborted-A", entry_id="id-A"))
+        # Gói v=2 đến ở chế độ ASYNC kèm prev_entry_id="id-B"
+        result = client.post(
+            "/api/v1/replicate",
+            json=body(
+                2,
+                2,
+                "async-v2",
+                key="k2",
+                entry_id="id-2",
+                commit_entry_id="id-2",
+                prev_entry_id="id-B",
+            ),
+        )
+        assert result.status_code == 200
+        assert client.get("/api/v1/read/k").json()["value"] == "authoritative-B"
+        assert client.get("/api/v1/read/k2").json()["value"] == "async-v2"
+        assert primary.catchup_calls == 1
+
+
+def test_duplicate_version_with_other_entry_id_is_not_acked(tmp_path):
+    """Bản ghi trùng chỉ được ACK khi đúng lần ghi đã commit, kể cả sau khi nạp lại từ WAL."""
+    primary = FakePrimary()
+    with open_client(make_node(tmp_path, primary)) as client:
+        start_alive(client, primary)
+        client.post("/api/v1/replicate", json=body(1, 1, "old", entry_id="id-1"))
+        again = client.post("/api/v1/replicate", json=body(1, 1, "old", entry_id="id-1"))
+        assert again.status_code == 200
+        primary.entries = [make_entry(1, value="old", entry_id="id-1")]
+
+    with open_client(make_node(tmp_path, primary)) as client:
+        start_alive(client, primary)
+        other = client.post("/api/v1/replicate", json=body(1, 0, "new", entry_id="id-X"))
+        assert other.status_code == 503
+        assert other.json()["reason"] == "ENTRY_MISMATCH"
+        state = client.get("/api/v1/debug/state").json()
+        assert state["diverged"] is False
+        assert client.get("/api/v1/read/k").json()["value"] == "old"
+
+
+def test_next_version_on_top_of_other_history_marks_diverged(tmp_path):
+    primary = FakePrimary()
+    with open_client(make_node(tmp_path, primary)) as client:
+        start_alive(client, primary)
+        client.post("/api/v1/replicate", json=body(1, 1, "old", entry_id="id-1"))
+        result = client.post(
+            "/api/v1/replicate",
+            json=body(2, 2, "new", entry_id="id-2", prev_entry_id="id-X"),
+        )
+        assert result.status_code == 503
+        assert result.json()["reason"] == "DIVERGED"
+        state = client.get("/api/v1/debug/state").json()
+        assert state["diverged"] is True and state["current_version"] == 1
+
+
+def test_fault_injection_endpoint_is_disabled_by_default(tmp_path):
+    primary = FakePrimary()
+    with open_client(make_node(tmp_path, primary)) as client:
+        response = client.post("/api/v1/debug/faults", json={"fail_read": True})
+        assert response.status_code == 403
+        assert client.get("/api/v1/debug/state").json()["faults"]["fail_read"] is False
+
+
 def test_concurrent_gap_detections_share_one_catchup_call(tmp_path):
     primary = FakePrimary(delay=0.05)
     with open_client(make_node(tmp_path, primary)) as client:
@@ -769,3 +839,73 @@ def test_concurrent_gap_detections_share_one_catchup_call(tmp_path):
         assert [response.status_code for response in results] == [200, 200]
         assert primary.catchup_calls == 1
 
+
+def test_catchup_detects_primary_with_other_history_even_when_ahead(tmp_path):
+    """Primary mất đĩa rồi ghi vượt version của Backup: phải phân kỳ, không nối hai lịch sử vào nhau."""
+    primary = FakePrimary([make_entry(v, value="x", entry_id=f"cu-{v}") for v in (1, 2)])
+    node = make_node(tmp_path, primary)
+    with open_client(node) as client:
+        start_alive(client, primary)
+        assert wait_until(lambda: node.current_version == 2)
+        primary.entries = [make_entry(v, value="x", entry_id=f"moi-{v}") for v in (1, 2, 3)]
+        client.post("/api/v1/debug/catchup")
+        assert node.diverged is True
+        assert node.current_version == 2
+
+
+def test_commit_during_health_probe_is_not_divergence(tmp_path):
+    """Backup commit v1 trong lúc chờ phản hồi health còn ghi version=0: không phải phân kỳ."""
+
+    async def run():
+        async def handler(request):
+            assert (await node.replicate(body(1, 1)))[0]
+            return httpx.Response(200, json={"current_version": 0})
+
+        primary = FakePrimary()
+        primary.transport = httpx.MockTransport(handler)
+        node = make_node(tmp_path, primary)
+        node.load_wal()
+        await node.probe_primary()
+        await node.close()
+        return node
+
+    node = asyncio.run(run())
+    assert node.current_version == 1
+    assert node.diverged is False
+
+
+def test_commit_during_catchup_is_not_divergence(tmp_path):
+    async def run():
+        async def handler(request):
+            assert (await node.replicate(body(1, 1)))[0]
+            return httpx.Response(
+                200, json={"current_primary_version": 0, "missed_count": 0, "entries": []}
+            )
+
+        primary = FakePrimary()
+        primary.transport = httpx.MockTransport(handler)
+        node = make_node(tmp_path, primary)
+        node.load_wal()
+        await node.catch_up()
+        await node.close()
+        return node
+
+    node = asyncio.run(run())
+    assert node.current_version == 1
+    assert node.diverged is False
+
+
+def test_failed_wal_append_leaves_no_partial_record(tmp_path, monkeypatch):
+    node = make_node(tmp_path, FakePrimary())
+    node.load_wal()
+
+    def broken_fsync(_):
+        raise OSError("đĩa lỗi")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("node.os.fsync", broken_fsync)
+        with pytest.raises(OSError):
+            node._append_batch([make_entry(1, value="x"), make_entry(2, value="x")])
+    node._append_batch([make_entry(1, value="x"), make_entry(2, value="x")])
+    node.load_wal()
+    assert node.current_version == 2

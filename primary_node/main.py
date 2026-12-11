@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import uuid
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Query
@@ -62,6 +63,8 @@ def _parse_and_validate_wal_line(raw_line: bytes, expected_min_version: int) -> 
         raise ValueError("Bản ghi PUT trong WAL thiếu trường value")
     if op == "DELETE" and "value" not in entry:
         entry["value"] = None
+    if "entry_id" in entry and not isinstance(entry["entry_id"], str):
+        raise ValueError("entry_id trong WAL không hợp lệ")
 
     return entry
 
@@ -112,22 +115,29 @@ def load_wal_from_disk():
                 continue
             try:
                 entry = _parse_and_validate_wal_line(raw_line, current_version)
-                write_log.append(entry)
-                apply_entry_to_memory(entry)
-                current_version = entry["version"]
-                valid_lines.append(raw_line.rstrip(b"\r") + b"\n")
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as e:
                 if idx == last_non_empty_idx:
                     print(
                         f"[!] Phát hiện dòng cuối WAL bị ghi dở (do docker kill), tự động cắt bỏ: {e}"
                     )
                     need_truncate = True
-                else:
-                    raise RuntimeError(
-                        f"Lỗi hỏng dữ liệu WAL ở dòng {idx + 1} (giữa file): {e}"
-                    )
+                    continue
+                raise RuntimeError(
+                    f"Lỗi hỏng dữ liệu WAL ở dòng {idx + 1} (giữa file): {e}"
+                )
+            # Primary chỉ ghi version liên tục; lỗ hổng không thể do crash gây ra nên không tự cắt.
+            if entry["version"] != current_version + 1:
+                raise RuntimeError(
+                    f"WAL không liên tục ở dòng {idx + 1}: cần version "
+                    f"{current_version + 1}, gặp {entry['version']}"
+                )
+            write_log.append(entry)
+            apply_entry_to_memory(entry)
+            current_version = entry["version"]
+            valid_lines.append(raw_line.rstrip(b"\r") + b"\n")
 
-        if need_truncate:
+        # Thiếu newline cuối (crash đúng byte đó) thì lần append sau sẽ dính vào dòng cũ.
+        if need_truncate or not raw_bytes.endswith(b"\n"):
             f.seek(0)
             f.writelines(valid_lines)
             f.truncate()
@@ -142,10 +152,17 @@ def load_wal_from_disk():
 def append_wal_to_disk(entry: Dict[str, Any]):
     """Ghi bền vững 1 bản ghi xuống đĩa (Append-only JSONL + fsync)."""
     os.makedirs(DATA_DIR, exist_ok=True)
-    with open(WAL_FILE, "a", encoding="utf-8", newline="\n") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
+    data = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+    with open(WAL_FILE, "ab", buffering=0) as f:
+        start = f.tell()
+        try:
+            if f.write(data) != len(data):
+                raise OSError("Ghi WAL không đủ byte (đĩa đầy?)")
+            os.fsync(f.fileno())
+        except OSError:
+            # Bỏ phần ghi dở, nếu không bản ghi sau dính vào và làm hỏng WAL ở giữa file.
+            f.truncate(start)
+            raise
 
 
 @asynccontextmanager
@@ -190,6 +207,14 @@ async def handle_write(req: WriteRequest):
     if op == "PUT" and req.value is None:
         raise HTTPException(status_code=400, detail="Thao tác PUT bắt buộc phải có value")
 
+    try:
+        # NaN/Infinity hay surrogate lẻ mà lọt vào log thì /catch-up lỗi 500 mãi mãi.
+        json.dumps([req.key, req.value], ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, RecursionError) as e:
+        raise HTTPException(
+            status_code=400, detail=f"Key/value không biểu diễn được bằng JSON chuẩn: {e}"
+        )
+
     mode = (req.consistency or "SYNC").upper()
     if mode not in ("SYNC", "ASYNC", "QUORUM"):
         raise HTTPException(
@@ -208,10 +233,12 @@ async def handle_write(req: WriteRequest):
     async with write_lock:
         assigned_version = current_version + 1
         now = time.time()
+        entry_id = f"{NODE_ID}-{assigned_version}-{uuid.uuid4().hex[:12]}"
+        prev_entry_id = write_log[-1].get("entry_id") if write_log else None
         is_poisoned = aborted_pending_version == assigned_version
 
         # Ở chế độ ASYNC thông thường: Primary commit ngay nên commit_version = assigned_version.
-        # Nếu version này trước đó có bản ghi pending rác do 503 để lại trên Backup,
+        # Nếu version này trước đó có thể có bản ghi pending rác do 503 để lại trên Backup,
         # hạ commit_version về current_version để Backup ghi đè pending[v] rồi mới commit(v).
         if mode == "ASYNC":
             commit_ver_in_payload = (
@@ -220,6 +247,13 @@ async def handle_write(req: WriteRequest):
         else:
             commit_ver_in_payload = current_version
 
+        if commit_ver_in_payload == assigned_version:
+            commit_entry_id_in_payload = entry_id
+        elif commit_ver_in_payload == current_version and current_version > 0:
+            commit_entry_id_in_payload = prev_entry_id
+        else:
+            commit_entry_id_in_payload = None
+
         log_entry = {
             "version": assigned_version,
             "commit_version": commit_ver_in_payload,
@@ -227,7 +261,14 @@ async def handle_write(req: WriteRequest):
             "key": req.key,
             "value": req.value if op == "PUT" else None,
             "timestamp": now,
+            "entry_id": entry_id,
         }
+
+        replicate_payload = dict(log_entry)
+        if commit_entry_id_in_payload is not None:
+            replicate_payload["commit_entry_id"] = commit_entry_id_in_payload
+        if prev_entry_id is not None:
+            replicate_payload["prev_entry_id"] = prev_entry_id
 
         loop = asyncio.get_running_loop()
 
@@ -243,7 +284,7 @@ async def handle_write(req: WriteRequest):
 
             repl_result = await replicate_entry(
                 backup_urls=BACKUP_URLS,
-                payload=log_entry,
+                payload=replicate_payload,
                 mode=mode,
                 quorum_w=w_required,
                 poisoned_pending=is_poisoned,
@@ -252,15 +293,16 @@ async def handle_write(req: WriteRequest):
             # Chế độ SYNC và QUORUM: Gửi sang Backup (lưu vào pending) và đợi đủ ACK
             repl_result = await replicate_entry(
                 backup_urls=BACKUP_URLS,
-                payload=log_entry,
+                payload=replicate_payload,
                 mode=mode,
                 quorum_w=w_required,
             )
 
-            # Nếu không đủ ACK -> Không ghi vào write_log/WAL, trả lỗi 503 ngay
+            # Nếu không đủ ACK -> Không ghi vào write_log/WAL, trả lỗi 503 ngay.
+            # Luôn đánh dấu aborted_pending_version vì một Backup có thể đã nhận /replicate
+            # và lưu pending[v] ngay trước khi Primary fail-fast hoặc timeout (kể cả khi acks == 1).
             if not repl_result["success"]:
-                if repl_result["acks"] > 1:
-                    aborted_pending_version = assigned_version
+                aborted_pending_version = assigned_version
                 raise HTTPException(
                     status_code=503,
                     detail={
@@ -277,6 +319,7 @@ async def handle_write(req: WriteRequest):
             try:
                 await loop.run_in_executor(None, append_wal_to_disk, log_entry)
             except Exception:
+                aborted_pending_version = assigned_version
                 await cancel_pending_replications(repl_result)
                 raise
 
@@ -286,15 +329,20 @@ async def handle_write(req: WriteRequest):
             current_version = assigned_version
             aborted_pending_version = None
 
-            # Gửi ngầm /commit cho các Backup đã ACK và xử lý tiếp các Backup về muộn (QUORUM)
+            # Gửi ngầm /commit (kèm commit_entry_id) cho các Backup đã ACK và xử lý tiếp các Backup về muộn (QUORUM)
             schedule_broadcast_commit(
-                repl_result.get("replicated_urls", []), current_version
+                repl_result.get("replicated_urls", []),
+                current_version,
+                commit_entry_id=entry_id,
             )
-            finalize_late_replications(repl_result, current_version)
+            finalize_late_replications(
+                repl_result, current_version, commit_entry_id=entry_id
+            )
 
     return {
         "status": "SUCCESS",
         "version": assigned_version,
+        "entry_id": entry_id,
         "key": req.key,
         "operation": op,
         "value": log_entry["value"],
@@ -341,6 +389,29 @@ async def handle_catch_up(from_version: int = Query(..., ge=0)):
         "current_primary_version": current_version,
         "missed_count": len(missed_entries),
         "entries": missed_entries,
+    }
+
+
+@app.get("/api/v1/debug/state")
+async def debug_state():
+    """Trạng thái chi tiết của Primary phục vụ kiểm thử và Demo Dashboard."""
+    return {
+        "node_id": NODE_ID,
+        "role": "PRIMARY",
+        "status": "ALIVE",
+        "current_version": current_version,
+        "key_count": len(storage),
+        "wal_path": WAL_FILE,
+        "backups": BACKUP_URLS,
+        "aborted_pending_version": aborted_pending_version,
+        "storage": {
+            k: {
+                "value": None if v.get("deleted") else v.get("value"),
+                "version": v.get("version", 0),
+                "deleted": bool(v.get("deleted", False)),
+            }
+            for k, v in list(storage.items())[-50:]
+        },
     }
 
 

@@ -12,6 +12,7 @@ from config import (
     CATCHUP_DELAY_MS,
     CATCHUP_HTTP_TIMEOUT,
     DATA_DIR,
+    ENABLE_FAULT_INJECTION,
     NODE_ID,
     PORT,
     PRIMARY_FAILURES_BEFORE_DEGRADED,
@@ -37,6 +38,7 @@ class ReplicateRequest(RequestModel):
     timestamp: float | None = None
     entry_id: str | None = None
     commit_entry_id: str | None = None
+    prev_entry_id: str | None = None
 
     @model_validator(mode="after")
     def require_value_for_put(self):
@@ -48,6 +50,13 @@ class ReplicateRequest(RequestModel):
 class CommitRequest(RequestModel):
     commit_version: int = Field(ge=0)
     commit_entry_id: str | None = None
+
+
+class FaultConfigRequest(RequestModel):
+    replicate_delay_ms: int | None = Field(default=None, ge=0)
+    read_delay_ms: int | None = Field(default=None, ge=0)
+    fail_replicate: bool | None = None
+    fail_read: bool | None = None
 
 
 def create_app(node: BackupNode | None = None) -> FastAPI:
@@ -89,6 +98,8 @@ def create_app(node: BackupNode | None = None) -> FastAPI:
         except RuntimeError as error:
             if str(error) == "NODE_CATCHING_UP":
                 raise HTTPException(status_code=503, detail="NODE_CATCHING_UP") from error
+            if str(error) == "FAULT_INJECTED_READ":
+                raise HTTPException(status_code=503, detail="FAULT_INJECTED_READ") from error
             raise
 
     @app.post("/api/v1/replicate")
@@ -124,6 +135,23 @@ def create_app(node: BackupNode | None = None) -> FastAPI:
     @app.get("/api/v1/debug/state")
     async def debug_state():
         return await backup.debug_state()
+
+    @app.post("/api/v1/debug/faults")
+    async def configure_faults(request: FaultConfigRequest):
+        if not ENABLE_FAULT_INJECTION:
+            raise HTTPException(status_code=403, detail="FAULT_INJECTION_DISABLED")
+        faults = await backup.set_faults(
+            replicate_delay_ms=request.replicate_delay_ms,
+            read_delay_ms=request.read_delay_ms,
+            fail_replicate=request.fail_replicate,
+            fail_read=request.fail_read,
+        )
+        return {"node_id": backup.node_id, "faults": faults}
+
+    @app.post("/api/v1/debug/catchup")
+    async def trigger_catchup():
+        ok = await backup.catch_up()
+        return {"node_id": backup.node_id, "caught_up": ok, "state": await backup.debug_state()}
 
     return app
 

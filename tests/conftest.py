@@ -23,7 +23,7 @@ COMPONENT_DIRS = {
     "proxy": None,  # file test tự sắp sys.path, xem docstring
 }
 # Tên module có thể bị trùng giữa các thư mục node.
-SHARED_MODULE_NAMES = ("config", "main", "node", "replication", "proxy")
+SHARED_MODULE_NAMES = ("config", "main", "node", "replication", "proxy", "smart_client")
 
 _stashed: dict[str, dict[str, object]] = {name: {} for name in COMPONENT_DIRS}
 _active = "backup"

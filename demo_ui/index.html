@@ -1,0 +1,645 @@
+<!DOCTYPE html>
+<html lang="vi">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Track C — Fault-Tolerant Replicated KV Store Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --card-alt: #162033;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --primary: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a78bfa;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+
+    header {
+      background: #0b1220;
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+
+    header h1 {
+      margin: 0;
+      font-size: 18px;
+      color: #f8fafc;
+    }
+
+    header .sub {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .container {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 18px 20px 36px;
+    }
+
+    .grid-nodes {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .grid-main {
+      display: grid;
+      grid-template-columns: 1.1fr 1fr;
+      gap: 16px;
+      margin-bottom: 18px;
+    }
+
+    @media (max-width: 960px) {
+      .grid-main {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+    }
+
+    .card h2 {
+      margin: 0 0 10px;
+      font-size: 14px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--primary);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .b-alive {
+      background: rgba(34, 197, 94, .18);
+      color: var(--green);
+      border: 1px solid rgba(34, 197, 94, .4);
+    }
+
+    .b-catch {
+      background: rgba(245, 158, 11, .18);
+      color: var(--amber);
+      border: 1px solid rgba(245, 158, 11, .4);
+    }
+
+    .b-deg {
+      background: rgba(167, 139, 250, .18);
+      color: var(--purple);
+      border: 1px solid rgba(167, 139, 250, .4);
+    }
+
+    .b-off {
+      background: rgba(239, 68, 68, .18);
+      color: var(--red);
+      border: 1px solid rgba(239, 68, 68, .4);
+    }
+
+    .kv-meta {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+
+    .kv-meta b {
+      color: #f8fafc;
+    }
+
+    .kv-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      background: var(--card-alt);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+
+    .kv-table th,
+    .kv-table td {
+      padding: 5px 8px;
+      border-bottom: 1px solid #263449;
+      text-align: left;
+      word-break: break-all;
+    }
+
+    .kv-table th {
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    .fault-box {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px dashed var(--border);
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      font-size: 12px;
+    }
+
+    label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 3px;
+    }
+
+    input,
+    select {
+      width: 100%;
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0b1220;
+      color: var(--text);
+      font-size: 13px;
+    }
+
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+
+    .row-3 {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+
+    button {
+      background: #0284c7;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    button:hover {
+      background: #0369a1;
+    }
+
+    button.sec {
+      background: #334155;
+    }
+
+    button.sec:hover {
+      background: #475569;
+    }
+
+    button.warn {
+      background: #b45309;
+    }
+
+    button.warn:hover {
+      background: #92400e;
+    }
+
+    button.danger {
+      background: #b91c1c;
+    }
+
+    button.danger:hover {
+      background: #991b1b;
+    }
+
+    button.sm {
+      padding: 4px 8px;
+      font-size: 11px;
+    }
+
+    .btn-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .compare-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    .result-box {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      white-space: pre-wrap;
+      max-height: 230px;
+      overflow: auto;
+    }
+
+    .log-list {
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font-family: Consolas, monospace;
+      font-size: 12px;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+
+    .log-item {
+      margin-bottom: 5px;
+      border-bottom: 1px solid #1e293b;
+      padding-bottom: 4px;
+    }
+
+    .ok-txt {
+      color: var(--green);
+    }
+
+    .warn-txt {
+      color: var(--amber);
+    }
+
+    .err-txt {
+      color: var(--red);
+    }
+
+    .scroll-table {
+      max-height: 125px;
+      overflow-y: auto;
+    }
+  </style>
+</head>
+
+<body>
+  <header>
+    <div>
+      <h1>Track C — Fault-Tolerant Replicated Key-Value Store (Live Demo Dashboard)</h1>
+      <div class="sub">Direct Client-Side Middleware (SmartKVClient — Tanenbaum Fig. 3-10) + Primary (SV1) + Backups
+        (SV2) + Proxy (SV3)</div>
+    </div>
+    <div class="btn-bar" style="margin:0;">
+      <button class="sec" onclick="refreshCluster()">Làm mới ngay</button>
+      <button class="warn" onclick="resetSession()">Reset Smart Session</button>
+    </div>
+  </header>
+
+  <div class="container">
+    <!-- 1. CLUSTER TOPOLOGY -->
+    <div id="nodesGrid" class="grid-nodes"></div>
+
+    <!-- 2. SMART CLIENT METRICS + DEMO SCENARIOS -->
+    <div class="card" style="margin-bottom: 16px;">
+      <h2>
+        <span>SmartKVClient Middleware State</span>
+        <span id="scBadge" class="badge b-alive">ACTIVE</span>
+      </h2>
+      <div id="scMeta" class="kv-meta"></div>
+      <div class="btn-bar">
+        <button onclick="runDemo('ryw')">1. Demo Read-Your-Writes (Async Lag)</button>
+        <button onclick="runDemo('monotonic')">2. Demo Monotonic Reads</button>
+        <button onclick="runDemo('cache')">3. Demo Read-Through Cache &amp; Invalidation</button>
+        <button onclick="runDemo('failover')">4. Demo Quorum + Failover + Catch-Up</button>
+      </div>
+      <div id="demoOutput" class="result-box" style="margin-top: 10px; display: none;"></div>
+    </div>
+
+    <!-- 3. INTERACTIVE WRITE & COMPARE READ -->
+    <div class="grid-main">
+      <div class="card">
+        <h2>Ghi dữ liệu (PUT / DELETE qua SmartKVClient → Primary)</h2>
+        <div class="row">
+          <div>
+            <label>Key</label>
+            <input id="wKey" value="student/ptit/01" />
+          </div>
+          <div>
+            <label>Value (chuỗi hoặc JSON)</label>
+            <input id="wVal" value='{"name": "An", "score": 9.5}' />
+          </div>
+        </div>
+        <div class="row-3">
+          <div>
+            <label>Operation</label>
+            <select id="wOp">
+              <option value="PUT">PUT</option>
+              <option value="DELETE">DELETE (Tombstone)</option>
+            </select>
+          </div>
+          <div>
+            <label>Consistency Mode</label>
+            <select id="wMode">
+              <option value="SYNC">SYNC (3/3)</option>
+              <option value="QUORUM">QUORUM (W)</option>
+              <option value="ASYNC">ASYNC (1/3 + FIFO)</option>
+            </select>
+          </div>
+          <div>
+            <label>Quorum W (chỉ dùng cho QUORUM)</label>
+            <input id="wQuorum" type="number" min="1" max="3" value="2" />
+          </div>
+        </div>
+        <button onclick="doWrite()">Gửi lệnh Ghi</button>
+        <div id="writeResult" class="result-box" style="margin-top:10px;">Chưa có lệnh ghi nào...</div>
+      </div>
+
+      <div class="card">
+        <h2>So sánh Đọc: Raw Direct Read vs SmartKVClient Read</h2>
+        <div class="row-3">
+          <div>
+            <label>Key cần đọc</label>
+            <input id="rKey" value="student/ptit/01" />
+          </div>
+          <div>
+            <label>Raw Target (đọc thẳng)</label>
+            <select id="rRawTarget">
+              <option value="backup-2">backup-2 (:8002)</option>
+              <option value="backup-1">backup-1 (:8001)</option>
+              <option value="primary">primary (:8000)</option>
+            </select>
+          </div>
+          <div>
+            <label>Chế độ Cache của SmartClient</label>
+            <select id="rBypass">
+              <option value="false">Read-Through Cache (TTL)</option>
+              <option value="true">Bypass Cache (Ép kiểm tra Replica)</option>
+            </select>
+          </div>
+        </div>
+        <button onclick="doCompareRead()">Đọc &amp; So sánh Raw vs Smart</button>
+        <div class="compare-grid">
+          <div>
+            <label>Raw Direct Read (Không bảo vệ)</label>
+            <div id="rawReadBox" class="result-box">—</div>
+          </div>
+          <div>
+            <label>SmartKVClient Read (RYW + MR + Cache + Failover)</label>
+            <div id="smartReadBox" class="result-box">—</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4. ACTIVITY TIMELINE -->
+    <div class="card">
+      <h2>Nhật ký Sự kiện Trực tiếp (Event Timeline)</h2>
+      <div id="eventLog" class="log-list"></div>
+    </div>
+  </div>
+
+  <script>
+    // Key/value do người dùng nhập: phải escape trước khi ghép vào innerHTML.
+    function esc(text) {
+      const el = document.createElement("span");
+      el.textContent = text;
+      return el.innerHTML;
+    }
+
+    async function fetchJson(url, options) {
+      const res = await fetch(url, options);
+      const text = await res.text();
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = { detail: text };
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${JSON.stringify(data.detail ?? data)}`);
+      return data;
+    }
+
+    window.addEventListener("unhandledrejection", (e) => addLog(String(e.reason), "err"));
+
+    function badgeClass(status) {
+      if (status === "ALIVE") return "b-alive";
+      if (status === "CATCHING_UP") return "b-catch";
+      if (status === "DEGRADED") return "b-deg";
+      return "b-off";
+    }
+
+    function addLog(msg, level = "ok") {
+      const box = document.getElementById("eventLog");
+      const ts = new Date().toLocaleTimeString();
+      const cls = level === "err" ? "err-txt" : level === "warn" ? "warn-txt" : "ok-txt";
+      const div = document.createElement("div");
+      div.className = "log-item";
+      div.innerHTML = `<span style="color:#64748b">[${ts}]</span> <span class="${cls}">${esc(msg)}</span>`;
+      box.prepend(div);
+    }
+
+    function renderStorageTable(storageObj) {
+      const entries = Object.entries(storageObj || {});
+      if (!entries.length) return `<div style="font-size:12px;color:#64748b;">(Chưa có khóa nào)</div>`;
+      const rows = entries.slice(-8).reverse().map(([k, v]) => {
+        const valStr = v.deleted ? '<span class="err-txt">TOMBSTONE (deleted)</span>' : esc(JSON.stringify(v.value));
+        return `<tr><td>${esc(k)}</td><td>${valStr}</td><td>v${v.version}</td></tr>`;
+      }).join("");
+      return `<div class="scroll-table"><table class="kv-table"><thead><tr><th>Key</th><th>Value</th><th>Ver</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+    }
+
+    async function setFault(node, payload) {
+      const data = await fetchJson("/api/dashboard/faults", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ node, ...payload }),
+      });
+      addLog(`Cập nhật fault trên ${node}: ${JSON.stringify(data.faults || data)}`, "warn");
+      refreshCluster();
+    }
+
+    async function triggerCatchup(node) {
+      const data = await fetchJson(`/api/dashboard/catchup/${node}`, { method: "POST" });
+      addLog(`Kích hoạt Catch-Up trên ${node}: caught_up=${data.caught_up}, version=${data.state?.current_version}`, "ok");
+      refreshCluster();
+    }
+
+    async function refreshCluster() {
+      try {
+        const data = await fetchJson("/api/dashboard/cluster");
+        const grid = document.getElementById("nodesGrid");
+        grid.innerHTML = data.nodes.map(n => {
+          const st = n.health?.status || "OFFLINE";
+          const ver = n.health?.current_version ?? "—";
+          const dbg = n.debug || {};
+          const faults = dbg.faults || {};
+          let extra = "";
+          if (n.role === "PRIMARY" || n.role === "BACKUP") {
+            extra += renderStorageTable(dbg.storage);
+          }
+          if (n.role === "BACKUP" && n.online) {
+            const delayVal = faults.replicate_delay_ms || 0;
+            const rDelayVal = faults.read_delay_ms || 0;
+            const failRep = !!faults.fail_replicate;
+            const failRead = !!faults.fail_read;
+            extra += `
+              <div class="fault-box">
+                <button class="sm ${delayVal > 0 ? 'warn' : 'sec'}" onclick="setFault('${n.label}', {replicate_delay_ms: ${delayVal > 0 ? 0 : 2500}})">
+                  Lag Replicate: ${delayVal}ms
+                </button>
+                <button class="sm ${rDelayVal > 0 ? 'warn' : 'sec'}" onclick="setFault('${n.label}', {read_delay_ms: ${rDelayVal > 0 ? 0 : 1800}})">
+                  Lag Read: ${rDelayVal}ms
+                </button>
+                <button class="sm ${failRep ? 'danger' : 'sec'}" onclick="setFault('${n.label}', {fail_replicate: ${!failRep}})">
+                  Fail Replicate: ${failRep ? 'ON' : 'OFF'}
+                </button>
+                <button class="sm ${failRead ? 'danger' : 'sec'}" onclick="setFault('${n.label}', {fail_read: ${!failRead}})">
+                  Fail Read: ${failRead ? 'ON' : 'OFF'}
+                </button>
+                <button class="sm" style="grid-column: span 2;" onclick="triggerCatchup('${n.label}')">
+                  Force Catch-Up Now
+                </button>
+              </div>
+            `;
+          }
+          return `
+            <div class="card">
+              <h2>
+                <span>${n.label.toUpperCase()} (${n.role})</span>
+                <span class="badge ${badgeClass(st)}">${st}</span>
+              </h2>
+              <div class="kv-meta">
+                <span>URL: <b>${n.url}</b></span>
+                <span>Version: <b>v${ver}</b></span>
+                ${dbg.key_count !== undefined ? `<span>Keys: <b>${dbg.key_count}</b></span>` : ""}
+                ${dbg.pending ? `<span>Pending: <b>[${dbg.pending.join(",")}]</b></span>` : ""}
+              </div>
+              ${extra}
+            </div>
+          `;
+        }).join("");
+
+        const sc = data.smart_client;
+        const sess = sc.session;
+        const st = sc.stats.stats;
+        document.getElementById("scMeta").innerHTML = `
+          <span>last_written: <b>v${sess.last_written_version}</b></span>
+          <span>last_read: <b>v${sess.last_read_version}</b></span>
+          <span>required: <b>v${sess.required_version}</b></span>
+          <span>cache: <b>${sess.cache_size}/${sess.cache_max_size}</b> (TTL ${sess.cache_ttl}s)</span>
+          <span>cache_hits: <b>${st.cache_hits}</b> (${(sc.stats.cache_hit_rate * 100).toFixed(0)}%)</span>
+          <span>stale_rejected: <b class="warn-txt">${st.stale_rejections}</b></span>
+          <span>failovers: <b class="warn-txt">${st.backup_failovers}</b></span>
+          <span>primary_fallbacks: <b>${st.primary_fallbacks}</b></span>
+        `;
+      } catch (e) {
+        addLog("Lỗi tải trạng thái cụm: " + e, "err");
+      }
+    }
+
+    async function doWrite() {
+      const payload = {
+        operation: document.getElementById("wOp").value,
+        key: document.getElementById("wKey").value.trim(),
+        value: document.getElementById("wVal").value,
+        consistency: document.getElementById("wMode").value,
+        quorum_w: parseInt(document.getElementById("wQuorum").value, 10) || 2,
+      };
+      const out = await fetchJson("/api/dashboard/write", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      document.getElementById("writeResult").textContent = JSON.stringify(out, null, 2);
+      document.getElementById("rKey").value = payload.key;
+      if (out.ok) {
+        addLog(`WRITE ${payload.operation} '${payload.key}' [${payload.consistency}] -> v${out.data.version} (${out.latency_ms}ms)`, "ok");
+      } else {
+        addLog(`WRITE FAILED (${out.status_code}): ${JSON.stringify(out.error)}`, "err");
+      }
+      refreshCluster();
+    }
+
+    async function doCompareRead() {
+      const payload = {
+        key: document.getElementById("rKey").value.trim(),
+        raw_target: document.getElementById("rRawTarget").value,
+        bypass_cache: document.getElementById("rBypass").value === "true",
+      };
+      const out = await fetchJson("/api/dashboard/read", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      document.getElementById("rawReadBox").textContent = JSON.stringify(out.raw, null, 2);
+      document.getElementById("smartReadBox").textContent = JSON.stringify(out.smart, null, 2);
+      if (out.smart?.ok) {
+        const m = out.smart.meta;
+        addLog(`READ '${payload.key}' -> source=${m.source} (${m.node}), stale_rejected=${m.stale_rejected}, failover=${m.failover_count}, ${m.latency_ms}ms`, m.stale_rejected || m.failover_count ? "warn" : "ok");
+      } else {
+        addLog(`READ FAILED '${payload.key}': ${JSON.stringify(out.smart?.error)}`, "err");
+      }
+      refreshCluster();
+    }
+
+    async function runDemo(scenario) {
+      const outBox = document.getElementById("demoOutput");
+      outBox.style.display = "block";
+      outBox.textContent = `Đang chạy kịch bản '${scenario}' trên cụm thật...`;
+      let data;
+      try {
+        data = await fetchJson(`/api/dashboard/demo/${scenario}`, { method: "POST" });
+      } catch (e) {
+        outBox.textContent = `Demo thất bại: ${e.message}`;
+        addLog(`Demo '${scenario}' thất bại: ${e.message}`, "err");
+        refreshCluster();
+        return;
+      }
+      outBox.textContent = JSON.stringify(data, null, 2);
+      addLog(`Hoàn thành kịch bản Demo: ${data.scenario || scenario}`, "ok");
+      refreshCluster();
+    }
+
+    async function resetSession() {
+      await fetchJson("/api/dashboard/session/reset", { method: "POST" });
+      addLog("Đã reset phiên SmartKVClient về version 0", "warn");
+      refreshCluster();
+    }
+
+    refreshCluster();
+    setInterval(refreshCluster, 2000);
+  </script>
+</body>
+
+</html>
