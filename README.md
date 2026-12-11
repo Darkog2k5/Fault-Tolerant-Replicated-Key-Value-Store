@@ -62,6 +62,7 @@ Fault-Tolerant-Replicated-Key-Value-Store/
     ├── test_demo_dashboard.py
     ├── test_e2e_full_cluster.py  # Kiểm thử E2E 4 tiến trình thật (không mock)
     ├── bench_recovery.py         # Benchmark phục hồi & độ trễ đọc
+    ├── stress_consistency.py     # Phá cụm ngẫu nhiên, đo Read-Your-Writes / Monotonic Reads
     ├── mock_backup.py
     └── mock_client.py
 ```
