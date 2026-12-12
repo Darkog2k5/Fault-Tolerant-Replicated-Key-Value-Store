@@ -448,7 +448,7 @@ def create_proxy_app(
 
         response.headers["X-Session-ID"] = _header_safe(meta.session_id)
         response.headers["X-Proxy-Source"] = meta.source
-        response.headers["X-Proxy-Node"] = meta.node
+        response.headers["X-Proxy-Node"] = _header_safe(meta.node)
         response.headers["X-Required-Version"] = str(meta.required_version)
         response.headers["X-Stale-Rejected"] = str(meta.stale_rejected).lower()
         response.headers["X-Failover-Count"] = str(meta.failover_count)
