@@ -53,8 +53,9 @@ class CommitRequest(RequestModel):
 
 
 class FaultConfigRequest(RequestModel):
-    replicate_delay_ms: int | None = Field(default=None, ge=0)
-    read_delay_ms: int | None = Field(default=None, ge=0)
+    # Trần 60 s: độ trễ quá lớn treo request (và giữ kết nối) gần như vĩnh viễn.
+    replicate_delay_ms: int | None = Field(default=None, ge=0, le=60_000)
+    read_delay_ms: int | None = Field(default=None, ge=0, le=60_000)
     fail_replicate: bool | None = None
     fail_read: bool | None = None
 
