@@ -1,5 +1,7 @@
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-.env
+# Build context của Dashboard là thư mục gốc (cần client_proxy/smart_client.py), nên Docker bỏ qua
+# demo_ui/.dockerignore. BuildKit đọc file <Dockerfile>.dockerignore này; chỉ gửi đúng các file COPY.
+*
+!client_proxy/smart_client.py
+!demo_ui/app.py
+!demo_ui/index.html
+!demo_ui/requirements.txt

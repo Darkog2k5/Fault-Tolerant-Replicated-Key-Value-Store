@@ -115,6 +115,8 @@ python tests/mock_client.py
 docker compose down -v
 ```
 
+Nếu báo `Bind for ...:8080 failed: port is already allocated` (cổng 8080 đã bị chương trình khác, kể cả Docker Desktop, chiếm), đổi cổng Proxy trên máy: `PROXY_PORT=18080 docker compose up --build -d` (PowerShell: `$env:PROXY_PORT=18080; docker compose up --build -d`). Dashboard đổi tương tự bằng `DASHBOARD_PORT`.
+
 ### Cách 2: Chạy bộ kiểm thử tự động toàn diện bằng Python (`pytest`)
 
 Yêu cầu **Python ≥ 3.10**.
