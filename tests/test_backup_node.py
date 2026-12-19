@@ -754,7 +754,7 @@ def test_empty_key_read_is_rejected_like_primary(tmp_path):
 
 
 def test_prev_entry_id_discards_stale_pending_even_during_async_write(tmp_path):
-    """Ngay cả khi gói tiếp theo là ASYNC (commit_version == version), prev_entry_id vẫn chặn Split-Brain."""
+    """Ngay cả khi gói tiếp theo là ASYNC (commit_version == version), prev_entry_id vẫn chặn commit nhầm bản ghi đã huỷ."""
     primary = FakePrimary()
     with open_client(make_node(tmp_path, primary, pending_ttl=60.0)) as client:
         start_alive(client, primary)

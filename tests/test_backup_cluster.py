@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import threading
 import time
 
 import pytest
@@ -439,18 +438,18 @@ def test_t15_quorum_late_ack_backup_gets_compensating_commit(cluster):
     # Tắt anti-entropy và TTL trên backup-1: chỉ /commit bù của Primary mới đưa được nó lên version mới.
     cluster.stop_backup(1)
     cluster.start_backup(1, SYNC_INTERVAL=120, PENDING_TTL=120)
+    cluster.wait_health("backup-1", status="ALIVE")
     base = cluster.write("t15-base", "base", consistency="SYNC")
     assert base.status_code == 200, base.text
     base_version = base.json()["version"]
     wait_node_version(cluster, ("primary", "backup-1", "backup-2"), base_version)
 
+    # Chỉ đánh thức backup-1 sau khi Primary đã trả lời: hẹn giờ cố định thì máy chậm sẽ ACK trước backup-2.
     cluster.suspend_backup(1)
-    resume = threading.Timer(0.6, cluster.resume_backup, args=(1,))
-    resume.start()
     try:
         accepted = cluster.write("t15-key", "late", consistency="QUORUM", quorum_w=2)
     finally:
-        resume.join()
+        cluster.resume_backup(1)
     assert accepted.status_code == 200, accepted.text
     body = accepted.json()
     assert body["acks"] == 2
@@ -501,15 +500,18 @@ def test_t16_proxy_session_guarantees_over_real_cluster(cluster):
         assert data["value"] == index
         assert data["node_version"] >= version
 
-    # Primary chết: ghi trả 503, đọc vẫn phục vụ từ Backup đã commit đủ.
+    # Primary chết: ghi trả 503, hoặc 504 nếu Proxy gửi trên kết nối cũ vừa đứt (đặc tả mục 4.2);
+    # đọc vẫn phục vụ từ Backup đã commit đủ.
     wait_node_version(cluster, ("backup-1", "backup-2"), version)
     cluster.stop_primary()
     failed = cluster.request(
         "proxy", "POST", "/api/v1/write", headers=session,
         json={"operation": "PUT", "key": "t16-key", "value": "x", "consistency": "SYNC"},
     )
-    assert failed.status_code == 503
-    assert failed.json()["detail"]["reason"] == "PRIMARY_UNREACHABLE"
+    assert (failed.status_code, failed.json()["detail"]["reason"]) in (
+        (503, "PRIMARY_UNREACHABLE"),
+        (504, "PRIMARY_TIMEOUT"),
+    )
     response = proxy_read("t16-key")
     assert response.headers["X-Proxy-Source"] == "backup"
     assert response.json()["value"] == 7
@@ -561,6 +563,7 @@ def test_t19_lost_commit_is_recovered_through_commit_entry_id(cluster):
     pytest.importorskip("psutil")
     cluster.stop_backup(1)
     cluster.start_backup(1, SYNC_INTERVAL=120, PENDING_TTL=120)
+    cluster.wait_health("backup-1", status="ALIVE")
     base = cluster.write("t19-base", "base", consistency="SYNC")
     assert base.status_code == 200, base.text
     wait_node_version(cluster, ("primary", "backup-1", "backup-2"), base.json()["version"])

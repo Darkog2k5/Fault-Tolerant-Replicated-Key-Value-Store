@@ -40,7 +40,7 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
       "quorum_w": 2                 // Tuỳ chọn: Số node tối thiểu cần ACK khi chạy QUORUM (1 <= W <= N, mặc định W=2)
     }
 
-* **Cơ chế chống Split-Brain đa lớp:**
+* **Cơ chế chống phân kỳ dữ liệu đa lớp:**
   1. Mọi bản ghi đều có `entry_id` duy nhất lưu bền vững trong `primary_wal.jsonl`.
   2. Mọi lệnh `SYNC`/`QUORUM` thất bại `503` (bất kể `actual_acks == 1` hay `> 1`) đều đặt `aborted_pending_version = assigned_version`. Nếu lệnh kế tiếp ở cùng version là `ASYNC`, Primary hạ `commit_version = current_version` và yêu cầu worker gửi tường minh `POST /api/v1/commit {"commit_version": v, "commit_entry_id": entry_id}`.
   3. Khi gộp/xả hàng đợi `ASYNC` bị ứ đọng, cờ bảo vệ `poisoned_pending` luôn được bảo toàn cho bản ghi mới nhất; đồng thời mỗi gói `/replicate` mang kèm `prev_entry_id` và `commit_entry_id` để Backup xác thực chuỗi danh tính tuyệt đối.
