@@ -203,7 +203,7 @@ async def _async_worker_loop(url: str, queue: asyncio.Queue):
 
                 # Nếu Backup đang lỗi và trong queue dồn nhiều bản ghi mới hơn,
                 # xả các bản ghi trung gian và giữ lại bản mới nhất (Backup sẽ dùng /catch-up),
-                # đồng thời bảo toàn cờ chống poisoned pending để tuyệt đối không gây Split-Brain.
+                # đồng thời bảo toàn cờ chống poisoned pending để Backup không commit nhầm bản ghi đã huỷ.
                 if not ok and not queue.empty():
                     had_poisoned = bool(require_explicit_commit)
                     latest_item = None

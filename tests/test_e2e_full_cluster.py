@@ -125,7 +125,7 @@ def test_e2e_01_smart_client_sdk_crud_tombstone_and_convergence(full_cluster: Cl
 
 def test_e2e_02_split_brain_window_between_timeout_and_ttl_prevented_by_entry_id(tmp_path):
     """
-    Chứng minh chốt triệt để lỗ hổng Split-Brain giữa REPLICATE_TIMEOUT (2.0s) và PENDING_TTL (15.0s):
+    Chứng minh không commit nhầm bản ghi đã huỷ giữa REPLICATE_TIMEOUT (2.0s) và PENDING_TTL (15.0s):
     - Backup 1 chạy với PENDING_TTL=15s (rất dài để heuristic TTL không thể cứu được).
     - SYNC ghi 'ABORTED_A' lỗi 503 khi Backup 2 tắt, nhưng Backup 1 đã lưu pending[2] = ABORTED_A.
     - Bật Backup 2, tạm dừng Backup 1 trong 2.3s (> REPLICATE_TIMEOUT=2.0s nhưng << PENDING_TTL=15s).

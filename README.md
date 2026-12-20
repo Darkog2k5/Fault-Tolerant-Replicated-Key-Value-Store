@@ -2,7 +2,7 @@
 > **Course:** Distributed Systems (INT1405) — Semester 1, 2026-2027  
 > **Topic:** Track C — Fault-Tolerant Replicated Key-Value Store  
 
-A distributed key-value storage cluster that replicates data across multiple storage nodes to provide high availability, crash recovery via custom Write-Ahead Logging (JSONL + `fsync`), Split-Brain protection via chained `entry_id`/`commit_entry_id`/`prev_entry_id`, configurable consistency guarantees (`SYNC`, `QUORUM`, `ASYNC`), a client-side middleware library (`SmartKVClient` — Tanenbaum Fig. 3-10), and a live Web Demo Dashboard.
+A distributed key-value storage cluster that replicates data across multiple storage nodes to provide high availability, crash recovery via custom Write-Ahead Logging (JSONL + `fsync`), protection against replica divergence via chained `entry_id`/`commit_entry_id`/`prev_entry_id`, configurable consistency guarantees (`SYNC`, `QUORUM`, `ASYNC`), a client-side middleware library (`SmartKVClient` — Tanenbaum Fig. 3-10), and a live Web Demo Dashboard.
 
 ---
 
@@ -62,6 +62,7 @@ Fault-Tolerant-Replicated-Key-Value-Store/
     ├── test_demo_dashboard.py
     ├── test_e2e_full_cluster.py  # Kiểm thử E2E 4 tiến trình thật (không mock)
     ├── bench_recovery.py         # Benchmark phục hồi & độ trễ đọc
+    ├── bench_latency.py          # Đo độ trễ ghi/đọc theo từng chế độ nhất quán
     ├── stress_consistency.py     # Phá cụm ngẫu nhiên, đo Read-Your-Writes / Monotonic Reads
     ├── mock_backup.py
     └── mock_client.py

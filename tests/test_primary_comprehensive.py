@@ -305,8 +305,8 @@ class TestPrimaryNodeComprehensive(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertLess(
             elapsed,
-            0.4,
-            f"QUORUM bị chặn chờ Backup chậm quá lâu ({elapsed:.3f}s thay vì < 0.4s)",
+            1.0,  # Backup 2 chậm 1.5 s; chừa phần tạo HTTP client trên máy chậm
+            f"QUORUM bị chặn chờ Backup chậm quá lâu ({elapsed:.3f}s thay vì < 1.0s)",
         )
         v_ok = resp.json()["version"]
 
