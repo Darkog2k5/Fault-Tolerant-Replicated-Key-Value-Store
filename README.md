@@ -13,7 +13,7 @@ A distributed key-value storage cluster that replicates data across multiple sto
 | **Sinh viên 1** | **Primary Coordinator Node & Write Protocol** | `primary_node/` | Tiếp nhận `PUT/DELETE`, cấp phát `version` tăng đơn điệu + `entry_id` duy nhất, quản lý WAL (`primary_wal.jsonl`) qua `run_in_executor`, điều phối nhân bản (`SYNC`, `QUORUM` early-return + late-commit, `ASYNC` FIFO Queue chống poisoned pending) và API Catch-Up. |
 | **Sinh viên 2** | **Backup Replica Nodes & Catch-Up Recovery** | `backup_node/` | Lưu trữ bền vững (`backup_wal.jsonl`, ghi `fsync` qua `run_in_executor`), xác thực nguyên tử toàn bộ tiền tố `pending` theo chuỗi `entry_id`/`prev_entry_id`, phát hiện gap/phân kỳ (`DIVERGED`), tự động Catch-Up sau crash và đồng bộ chống entropy định kỳ. |
 | **Sinh viên 3** | **Smart Client Middleware (Fig. 3-10) & Proxy** | `client_proxy/` | Thư viện client-side `SmartKVClient` / `AsyncSmartKVClient` (`smart_client.py`) và HTTP Sidecar (`proxy.py`): đảm bảo **Read-Your-Writes** & **Monotonic Reads**, **Local Read-Through Cache** (TTL + LRU + Tombstone, không giả mạo `node_version`) và tự động Failover. |
-| **Demo & Test** | **Dashboard Trực quan & Bộ Kiểm thử E2E** | `demo_ui/`, `tests/` | Web Dashboard (cổng `8500`) nhúng trực tiếp `AsyncSmartKVClient` để trình diễn so sánh Raw Read vs Smart Client; bộ 118 test đơn vị + tích hợp 4 tiến trình thật (`test_e2e_full_cluster.py`) và benchmark phục hồi. |
+| **Demo & Test** | **Dashboard Trực quan & Bộ Kiểm thử E2E** | `demo_ui/`, `tests/` | Web Dashboard (cổng `8500`) nhúng trực tiếp `AsyncSmartKVClient` để trình diễn so sánh Raw Read vs Smart Client; bộ 120 test đơn vị + tích hợp 4 tiến trình thật (`test_e2e_full_cluster.py`) và benchmark phục hồi. |
 
 ---
 
@@ -22,7 +22,7 @@ A distributed key-value storage cluster that replicates data across multiple sto
 ```text
 Fault-Tolerant-Replicated-Key-Value-Store/
 ├── docker-compose.yml            # Khởi động cả cụm: Primary, 2 Backups, Proxy, Demo Dashboard
-├── PROTOCOL_SPEC.md              # Đặc tả giao thức API chuẩn hoá (v4.2 Finalized)
+├── PROTOCOL_SPEC.md              # Đặc tả giao thức API chuẩn hoá (v4.3 Finalized)
 ├── README.md                     # Tài liệu giới thiệu & hướng dẫn chạy
 │
 ├── primary_node/                 # [SV1] Primary Coordinator Node (Port 8000)
@@ -72,7 +72,7 @@ Fault-Tolerant-Replicated-Key-Value-Store/
 
 ## 3. QUY ƯỚC CỔNG MẠNG & ĐẶC TẢ API
 
-Chi tiết đầy đủ tại 👉 **[PROTOCOL_SPEC.md](PROTOCOL_SPEC.md)** (v4.2 Finalized).
+Chi tiết đầy đủ tại 👉 **[PROTOCOL_SPEC.md](PROTOCOL_SPEC.md)** (v4.3 Finalized).
 
 * **Primary Node:** `http://localhost:8000` (Swagger: `http://localhost:8000/docs`)
 * **Backup Node 1:** `http://localhost:8001`
@@ -127,7 +127,7 @@ Yêu cầu **Python ≥ 3.10**.
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r tests/requirements.txt
 
-# Chạy toàn bộ 118 bài test (Unit + Mock + Cụm 3 node + E2E 4 tiến trình thật)
+# Chạy toàn bộ 120 bài test (Unit + Mock + Cụm 3 node + E2E 4 tiến trình thật)
 .\.venv\Scripts\python.exe -m pytest tests -v
 
 # Chỉ chạy bộ E2E 4 tiến trình thật (không mock)
