@@ -731,6 +731,17 @@ class TestClientProxyComprehensive(unittest.TestCase):
             with self.assertRaises(proxy_mod.SmartClientError) as ctx:
                 kv.put("k", 1)
             self.assertEqual(ctx.exception.status_code, 503)
+            # NaN không mã hoá được bằng JSON nên chưa gửi đi: lỗi đầu vào, không phải "không rõ kết quả".
+            with self.assertRaises(proxy_mod.SmartClientError) as ctx:
+                kv.put("k", float("nan"))
+            self.assertEqual(ctx.exception.status_code, 400)
+        r = httpx.post(
+            f"{self.proxy_url}/api/v1/write",
+            content='{"operation": "PUT", "key": "k", "value": NaN}',
+            headers={**headers, "Content-Type": "application/json"},
+            timeout=5.0,
+        )
+        self.assertEqual(r.status_code, 400)
 
     def test_18_dead_backup_costs_one_timeout_then_rests(self):
         """Backup timeout chỉ làm chậm một lần đọc; các lần sau bỏ qua nó, và vẫn dùng nó khi hết cách."""

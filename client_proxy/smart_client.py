@@ -81,8 +81,11 @@ def _extract_error_detail(resp: httpx.Response) -> Any:
         return resp.text or f"HTTP {resp.status_code}"
 
 
-def _write_error(error: Exception, primary_url: str) -> ClusterUnavailableError:
-    """Phân biệt lệnh ghi chắc chắn chưa tới Primary (503) với lệnh không rõ kết quả (504)."""
+def _write_error(error: Exception, primary_url: str) -> SmartClientError:
+    """Phân biệt lệnh ghi chắc chắn chưa tới Primary (400, 503) với lệnh không rõ kết quả (504)."""
+    # httpx không mã hoá được NaN/Infinity/surrogate lẻ nên chưa gửi gì đi.
+    if isinstance(error, ValueError):
+        return ValidationError(f"Key/value không biểu diễn được bằng JSON chuẩn: {error}")
     if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
         return ClusterUnavailableError(
             {
@@ -166,6 +169,8 @@ class SessionState:
         self.cache_max_size: int = max(1, int(cache_max_size))
         self.last_written_version: int = 0
         self.last_read_version: int = 0
+        # (version, entry_id) mới nhất đã thấy: so số version chỉ đúng khi hai bên chung một lịch sử.
+        self._seen_entry: Tuple[int, Optional[str]] = (0, None)
         # OrderedDict để hỗ trợ LRU eviction; đồng bộ nếu có backing_cache chia sẻ
         self._cache: OrderedDict[str, Dict[str, Any]] = OrderedDict()
         self._backing_cache: Optional[Dict[str, Dict[str, Any]]] = backing_cache
@@ -177,6 +182,14 @@ class SessionState:
     @property
     def required_version(self) -> int:
         return max(self.last_written_version, self.last_read_version)
+
+    @property
+    def read_params(self) -> Dict[str, Any]:
+        """Tham số để node từ chối đọc nếu không giữ đúng bản ghi mà phiên đã thấy."""
+        version, entry_id = self._seen_entry
+        if entry_id is None or version != self.required_version:
+            return {}
+        return {"after_version": version, "after_entry_id": entry_id}
 
     def _sync_backing(self) -> None:
         if self._backing_cache is not None:
@@ -209,9 +222,21 @@ class SessionState:
         self._sync_backing()
 
     def update_on_write(
-        self, key: str, value: Any, version: int, operation: str
+        self,
+        key: str,
+        value: Any,
+        version: int,
+        operation: str,
+        entry_id: Optional[str] = None,
+        required_at_send: int = 0,
     ) -> None:
         """Cập nhật trạng thái phiên và local_cache (write-through / tombstone) khi ghi thành công."""
+        # Primary luôn cấp số lớn hơn mọi version đã commit trước lúc gửi; nhỏ hơn nghĩa là nó đã
+        # mất dữ liệu cũ, nên phiên bắt đầu lại theo lịch sử mới.
+        if version <= required_at_send <= self.required_version:
+            self.reset()
+        if version >= self.required_version:
+            self._seen_entry = (version, entry_id)
         op = operation.upper()
         is_deleted = op == "DELETE"
         prev_required = self.required_version
@@ -254,6 +279,8 @@ class SessionState:
 
         self._prune_expired(now)
 
+        if node_v > self.required_version:
+            self._seen_entry = (node_v, resp_data.get("node_entry_id"))
         if node_v > self.last_read_version:
             self.last_read_version = node_v
 
@@ -313,6 +340,7 @@ class SessionState:
     def reset(self) -> None:
         self.last_written_version = 0
         self.last_read_version = 0
+        self._seen_entry = (0, None)
         self._cache.clear()
         self._sync_backing()
 
@@ -470,6 +498,7 @@ class AsyncSmartKVClient(_ReplicaRouting):
 
         client = await self._get_client()
         self.stats["total_writes"] += 1
+        required_at_send = self.session.required_version
 
         try:
             resp = await client.post(
@@ -494,6 +523,8 @@ class AsyncSmartKVClient(_ReplicaRouting):
                 value=data.get("value"),
                 version=written_version,
                 operation=op,
+                entry_id=data.get("entry_id"),
+                required_at_send=required_at_send,
             )
             self.stats["successful_writes"] += 1
 
@@ -517,6 +548,7 @@ class AsyncSmartKVClient(_ReplicaRouting):
 
         async with self._lock:
             required_version = self.session.required_version
+            read_params = self.session.read_params
             self.stats["total_reads"] += 1
 
             # Bước 0: Read-Through Cache (nếu bật và không yêu cầu bypass)
@@ -551,7 +583,9 @@ class AsyncSmartKVClient(_ReplicaRouting):
                 self.stats["primary_fallbacks"] += 1
             try:
                 resp = await client.get(
-                    f"{url}/api/v1/read/{encoded_key}", timeout=self.read_timeout
+                    f"{url}/api/v1/read/{encoded_key}",
+                    params=read_params,
+                    timeout=self.read_timeout,
                 )
                 data = resp.json() if resp.status_code == 200 else None
             except Exception as e:
@@ -573,7 +607,9 @@ class AsyncSmartKVClient(_ReplicaRouting):
                 continue
 
             async with self._lock:
-                self.session.update_on_read(key, data)
+                # Phiên bị đặt lại trong lúc chờ thì kết quả này thuộc lịch sử cũ, không ghi nhận.
+                if self.session.required_version >= required_version:
+                    self.session.update_on_read(key, data)
                 self.stats[f"{source}_hits"] += 1
 
             dt_ms = (time.perf_counter() - t0) * 1000.0
@@ -734,6 +770,7 @@ class SmartKVClient(_ReplicaRouting):
             payload["quorum_w"] = quorum_w
 
         self.stats["total_writes"] += 1
+        required_at_send = self.session.required_version
         try:
             resp = self._client.post(
                 f"{self.primary_url}/api/v1/write",
@@ -751,7 +788,12 @@ class SmartKVClient(_ReplicaRouting):
         data = resp.json()
         written_version = int(data.get("version", 0))
         self.session.update_on_write(
-            key=key, value=data.get("value"), version=written_version, operation=op
+            key=key,
+            value=data.get("value"),
+            version=written_version,
+            operation=op,
+            entry_id=data.get("entry_id"),
+            required_at_send=required_at_send,
         )
         self.stats["successful_writes"] += 1
         return data
@@ -772,6 +814,7 @@ class SmartKVClient(_ReplicaRouting):
             else self.cache_mode
         )
         required_version = self.session.required_version
+        read_params = self.session.read_params
         self.stats["total_reads"] += 1
 
         if eff_cache_mode == "read_through" and not bypass_cache:
@@ -801,7 +844,9 @@ class SmartKVClient(_ReplicaRouting):
                 self.stats["primary_fallbacks"] += 1
             try:
                 resp = self._client.get(
-                    f"{url}/api/v1/read/{encoded_key}", timeout=self.read_timeout
+                    f"{url}/api/v1/read/{encoded_key}",
+                    params=read_params,
+                    timeout=self.read_timeout,
                 )
                 data = resp.json() if resp.status_code == 200 else None
             except Exception as e:

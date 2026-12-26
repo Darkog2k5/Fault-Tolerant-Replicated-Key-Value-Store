@@ -1,7 +1,12 @@
-# CLUSTER API PROTOCOL SPECIFICATION (v4.2 — Finalized)
+# CLUSTER API PROTOCOL SPECIFICATION (v4.3 — Finalized)
 ## Track C: Fault-Tolerant Replicated Key-Value Store
 
 Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao thức truyền thông **đã chốt thống nhất** giữa cả 3 thành phần: **Primary Coordinator Node (SV1)**, **Backup Replica Nodes (SV2)** và **Smart Client Middleware / Proxy (SV3)**.
+
+### Nhật ký cập nhật v4.3
+
+- **Phản hồi đọc có thêm `node_entry_id`**, request đọc có thêm hai tham số tuỳ chọn `after_version` / `after_entry_id` (Mục 2.2). Node trả `409 HISTORY_MISMATCH` nếu giữ bản ghi khác ở version phiên đã thấy. Nhờ vậy, sau khi Primary mất đĩa và cấp lại số version, Client không nhận giá trị cũ từ Backup đã phân kỳ. Client cũ không gửi tham số thì hành vi không đổi.
+- **Key/value không biểu diễn được bằng JSON chuẩn** (`NaN`, `Infinity`, surrogate lẻ) bị SmartKVClient/Proxy từ chối bằng `400`, trước đây là `504`.
 
 ### Nhật ký cập nhật v4.2 (Finalized)
 
@@ -84,9 +89,12 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
       "value": "Nguyen Van A",
       "version": 8,                 // Phiên bản cập nhật gần nhất của riêng key này (0 nếu chưa từng tồn tại)
       "node_version": 12,           // Phiên bản tổng mới nhất ĐÃ COMMIT (current_version) của toàn Node
+      "node_entry_id": "primary-12-9f8e7d6c5b4a", // entry_id của bản ghi tại node_version; null nếu chưa có hoặc là bản ghi định dạng cũ
       "found": true,                // false nếu chưa từng tồn tại hoặc đã bị DELETE
       "deleted": false              // true nếu key đã bị xóa bằng lệnh DELETE
     }
+
+* **Kiểm tra cùng lịch sử (tuỳ chọn):** `?after_version={v}&after_entry_id={id}` là bản ghi mới nhất phiên đã thấy. Node đang giữ version `v` với `entry_id` khác thì trả **`409 Conflict`** (`{"detail": "HISTORY_MISMATCH"}`). Node chưa tới version `v`, hoặc bản ghi không có `entry_id`, thì bỏ qua kiểm tra này.
 
 ### 2.3. Phục hồi dữ liệu sau sự cố (`GET /api/v1/catch-up?from_version={v}`)
 * **Mục đích:** Dành cho Backup gọi khi khởi động lại hoặc khi phát hiện khuyết version (gap) / không khớp `entry_id`. Trả về danh sách các bản ghi **đã commit** có `version > from_version`. Backup gửi `from_version = current_version - 1` để nhận lại cả bản ghi cuối nó đang giữ: nếu `entry_id` khác nhau thì hai bên có lịch sử khác nhau → Backup đánh dấu `diverged`, không áp dụng gì.
@@ -199,6 +207,7 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
 * Trả về JSON giống hệt Mục 2.2 (`node_version` chỉ tính các bản ghi đã commit).
 * `CATCHING_UP`: trả **`503 Service Unavailable`** (`{"detail": "NODE_CATCHING_UP"}`).
 * `DEGRADED`: trả `200 OK` từ dữ liệu cục bộ kèm `node_version` thật. Xuất hiện sau `PRIMARY_FAILURES_BEFORE_DEGRADED` lần liên tiếp mất liên lạc với Primary (mặc định 5) hoặc khi phân kỳ (`diverged = true`): Primary báo version thấp hơn version Backup đang có lúc gửi request, hoặc giữ `entry_id` khác ở cùng version. Cờ này chỉ mất khi khởi động lại; muốn Backup lấy lại dữ liệu từ Primary thì phải xoá `DATA_DIR` của nó.
+* Mọi trạng thái trả `200` đều áp dụng kiểm tra `HISTORY_MISMATCH` của Mục 2.2; đây là lớp chặn dữ liệu cũ từ Backup `diverged` cho phiên đã thấy lịch sử mới.
 * `ALIVE`: phục vụ đọc và nhân bản bình thường.
 
 ### 3.4. Đồng bộ định kỳ (Anti-Entropy) & Endpoint Debug
@@ -226,11 +235,14 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
 ### 4.2. Quy tắc Nhất quán, Local Cache (TTL + LRU) & Failover
 1. **Theo dõi Phiên:** Duy trì `last_written_version`, `last_read_version` và `local_cache` (LRU tối đa `CACHE_MAX_SIZE`, mỗi mục lưu `value`, `version`, `node_version`, `deleted`, `cached_at`).
 2. **Khi Ghi (`PUT` / `DELETE`):** Gửi lên Primary. Nếu `200 OK`, cập nhật `last_written_version`, ghi write-through vào `local_cache` (bao gồm Tombstone khi `DELETE`) với `node_version = version` của chính lệnh ghi đó. Chỉ khi `version == prev_required_version + 1` (không có ghi ngoài xen giữa) thì các mục cache khác còn hạn mới được nâng `node_version = version`; ngược lại giữ nguyên `node_version` cũ.
+   * Nếu `version` nhận về không lớn hơn `required_version` lúc gửi thì Primary đã mất lịch sử cũ: xoá phiên và cache rồi bắt đầu lại từ lệnh ghi này.
+   * `400`: key/value không hợp lệ hoặc không biểu diễn được bằng JSON chuẩn, lệnh ghi chưa được gửi.
    * `503 PRIMARY_UNREACHABLE`: không kết nối được Primary, lệnh ghi chắc chắn chưa được nhận.
    * `504 WRITE_OUTCOME_UNKNOWN`: đã gửi nhưng mất phản hồi (quá `WRITE_TIMEOUT`); Primary có thể đã commit. Phiên không ghi nhận version này nên RYW không bao phủ lệnh ghi đó; Client cần đọc lại để xác minh.
    * Không gửi `X-Session-ID`/`session_id` thì mọi request dùng chung phiên `"default"`. Phiên bị loại do vượt `MAX_SESSIONS` mất đảm bảo nhất quán và bắt đầu lại từ 0.
 3. **Khi Đọc (`GET`):**
    * Tính `required_version = max(last_written_version, last_read_version)`.
+   * Gửi kèm `after_version` / `after_entry_id` của bản ghi mới nhất phiên đã thấy, nếu biết `entry_id` của nó. Node trả `409` được xử lý như node lỗi: chuyển sang node kế tiếp.
    * **Bước 0 (Read-Through Cache):** Nếu `cache_mode == "read_through"` và không `bypass_cache`, kiểm tra `local_cache[key]`. Chỉ hit khi **còn hạn `CACHE_TTL`** VÀ **`cached.node_version >= required_version`** (0 network RTT).
    * **Bước 1 (Backup Round-Robin & Failover):** Gọi lần lượt các Backup (`timeout = READ_TIMEOUT`, mặc định `2.0s`). Nếu timeout / lỗi mạng / HTTP `503` → tự động Failover sang Backup kế tiếp. Backup vừa timeout/mất kết nối được cho nghỉ 5 giây: xếp sau cả Primary để các lần đọc sau không phải chờ timeout lại (vẫn được tính vào `X-Failover-Count`). Nếu `node_version < required_version` → từ chối dữ liệu cũ (`stale_rejections += 1`) để bảo vệ **Read-Your-Writes** và **Monotonic Reads**.
    * **Bước 2 (Fallback Primary):** Nếu các Backup lỗi hoặc đều cũ hơn `required_version`, gọi trực tiếp Primary và kiểm tra `node_version >= required_version`.
