@@ -354,9 +354,18 @@ async def handle_write(req: WriteRequest):
 
 
 @app.get("/api/v1/read/{key:path}")
-async def handle_read(key: str):
+async def handle_read(
+    key: str,
+    after_version: int = Query(0, ge=0),
+    after_entry_id: Optional[str] = None,
+):
     if key == "":
         raise HTTPException(status_code=400, detail="Key không được để trống")
+    # Cùng số version nhưng khác entry_id: Primary đã mất lịch sử mà phiên này từng thấy.
+    if after_entry_id and 0 < after_version <= current_version:
+        if write_log[after_version - 1].get("entry_id") not in (None, after_entry_id):
+            raise HTTPException(status_code=409, detail="HISTORY_MISMATCH")
+    node_entry_id = write_log[-1].get("entry_id") if write_log else None
 
     if key in storage:
         item = storage[key]
@@ -367,6 +376,7 @@ async def handle_read(key: str):
             "value": None if is_deleted else item["value"],
             "version": item["version"],
             "node_version": current_version,
+            "node_entry_id": node_entry_id,
             "found": not is_deleted,
             "deleted": is_deleted,
         }
@@ -376,6 +386,7 @@ async def handle_read(key: str):
         "value": None,
         "version": 0,
         "node_version": current_version,
+        "node_entry_id": node_entry_id,
         "found": False,
         "deleted": False,
     }
