@@ -615,9 +615,9 @@ def test_primary_behind_backup_degrades_without_changing_local_data(tmp_path):
         assert primary.catchup_calls == 0
 
         local_read = client.get("/api/v1/read/k")
-        assert local_read.status_code == 200
-        assert local_read.json()["value"] == "keep-2"
-        assert local_read.json()["node_version"] == 2
+        assert local_read.status_code == 503
+        assert local_read.json()["detail"] == "NODE_DIVERGED"
+        assert client.get("/api/v1/debug/state").json()["storage"]["k"]["value"] == "keep-2"
         assert client.get("/api/v1/debug/state").json()["diverged"] is True
 
         primary.entries = [
@@ -627,7 +627,7 @@ def test_primary_behind_backup_degrades_without_changing_local_data(tmp_path):
         assert primary.version >= node.current_version
         assert client.get("/api/v1/health").json()["status"] == "DEGRADED"
         assert client.get("/api/v1/debug/state").json()["diverged"] is True
-        assert client.get("/api/v1/read/k").json()["value"] == "keep-2"
+        assert client.get("/api/v1/read/k").status_code == 503
         assert node.wal_file.read_bytes() == before_wal
 
 

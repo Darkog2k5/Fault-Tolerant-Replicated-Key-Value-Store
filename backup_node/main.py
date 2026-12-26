@@ -101,8 +101,8 @@ def create_app(node: BackupNode | None = None) -> FastAPI:
         try:
             return await backup.read(key, after_version, after_entry_id)
         except RuntimeError as error:
-            if str(error) == "NODE_CATCHING_UP":
-                raise HTTPException(status_code=503, detail="NODE_CATCHING_UP") from error
+            if str(error) in ("NODE_CATCHING_UP", "NODE_DIVERGED"):
+                raise HTTPException(status_code=503, detail=str(error)) from error
             if str(error) == "HISTORY_MISMATCH":
                 raise HTTPException(status_code=409, detail="HISTORY_MISMATCH") from error
             if str(error) == "FAULT_INJECTED_READ":

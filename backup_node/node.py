@@ -746,6 +746,9 @@ class BackupNode:
         async with self.lock:
             if self.is_catching_up:
                 raise RuntimeError("NODE_CATCHING_UP")
+            # Dữ liệu thuộc lịch sử khác Primary: phiên mới không có mốc nào để tự nhận ra.
+            if self.diverged:
+                raise RuntimeError("NODE_DIVERGED")
             # Cùng số version nhưng khác entry_id: phiên đã thấy một lịch sử khác (Primary mất đĩa).
             if self._committed_id_differs(after_version, after_entry_id):
                 raise RuntimeError("HISTORY_MISMATCH")

@@ -624,3 +624,10 @@ def test_t20_read_your_writes_after_primary_lost_its_disk(cluster):
                 data, meta = client.get_with_meta("k", bypass_cache=True)
                 assert data["value"] == value
                 assert meta.source == "primary"
+
+    # Phiên chưa đọc ghi gì không có mốc để so, nên Backup đã phân kỳ phải tự từ chối đọc.
+    for node in ("backup-1", "backup-2"):
+        cluster.wait_health(node, status="DEGRADED")
+    with SmartKVClient(*urls, session_id="chua-thay-gi") as fresh:
+        for _ in range(3):
+            assert fresh.get("k", bypass_cache=True)["value"] == "moi-2"
