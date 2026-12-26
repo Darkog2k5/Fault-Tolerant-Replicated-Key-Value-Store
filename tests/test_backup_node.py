@@ -175,6 +175,7 @@ def test_delete_keeps_tombstone_and_key_version(tmp_path):
             "value": None,
             "version": 2,
             "node_version": 2,
+            "node_entry_id": None,
             "found": False,
             "deleted": True,
         }
@@ -190,6 +191,7 @@ def test_unknown_key_read_shape(tmp_path):
             "value": None,
             "version": 0,
             "node_version": 0,
+            "node_entry_id": None,
             "found": False,
             "deleted": False,
         }
@@ -813,6 +815,20 @@ def test_next_version_on_top_of_other_history_marks_diverged(tmp_path):
         assert result.json()["reason"] == "DIVERGED"
         state = client.get("/api/v1/debug/state").json()
         assert state["diverged"] is True and state["current_version"] == 1
+
+
+def test_read_is_rejected_when_session_saw_another_history(tmp_path):
+    """Primary mất đĩa cấp lại version 1: version của Backup lớn hơn nhưng không chứa bản ghi đó."""
+    primary = FakePrimary()
+    with open_client(make_node(tmp_path, primary)) as client:
+        start_alive(client, primary)
+        client.post("/api/v1/replicate", json=body(1, 1, "old", entry_id="cu-1"))
+        assert client.get("/api/v1/read/k").json()["node_entry_id"] == "cu-1"
+        same = client.get("/api/v1/read/k", params={"after_version": 1, "after_entry_id": "cu-1"})
+        assert same.status_code == 200
+        other = client.get("/api/v1/read/k", params={"after_version": 1, "after_entry_id": "moi-1"})
+        assert other.status_code == 409
+        assert other.json()["detail"] == "HISTORY_MISMATCH"
 
 
 def test_fault_injection_endpoint_is_disabled_by_default(tmp_path):

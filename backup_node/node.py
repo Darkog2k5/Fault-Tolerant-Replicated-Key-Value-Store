@@ -736,7 +736,9 @@ class BackupNode:
                 "current_version": self.current_version,
             }
 
-    async def read(self, key: str) -> dict[str, Any]:
+    async def read(
+        self, key: str, after_version: int = 0, after_entry_id: str | None = None
+    ) -> dict[str, Any]:
         if self.fault_read_delay_ms > 0:
             await asyncio.sleep(self.fault_read_delay_ms / 1000.0)
         if self.fault_fail_read:
@@ -744,6 +746,10 @@ class BackupNode:
         async with self.lock:
             if self.is_catching_up:
                 raise RuntimeError("NODE_CATCHING_UP")
+            # Cùng số version nhưng khác entry_id: phiên đã thấy một lịch sử khác (Primary mất đĩa).
+            if self._committed_id_differs(after_version, after_entry_id):
+                raise RuntimeError("HISTORY_MISMATCH")
+            node_entry_id = self._committed_ids.get(self.current_version)
             item = self.storage.get(key)
             if item is None:
                 return {
@@ -752,6 +758,7 @@ class BackupNode:
                     "value": None,
                     "version": 0,
                     "node_version": self.current_version,
+                    "node_entry_id": node_entry_id,
                     "found": False,
                     "deleted": False,
                 }
@@ -762,6 +769,7 @@ class BackupNode:
                 "value": None if deleted else item["value"],
                 "version": item["version"],
                 "node_version": self.current_version,
+                "node_entry_id": node_entry_id,
                 "found": not deleted,
                 "deleted": deleted,
             }

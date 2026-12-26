@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Literal
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -90,15 +90,21 @@ def create_app(node: BackupNode | None = None) -> FastAPI:
 
     # {key:path} để khóa phân cấp như "users/101/profile" đọc được giống Primary.
     @app.get("/api/v1/read/{key:path}")
-    async def read(key: str):
+    async def read(
+        key: str,
+        after_version: int = Query(0, ge=0),
+        after_entry_id: str | None = None,
+    ):
         # Giống Primary và Proxy: khóa rỗng là yêu cầu sai, không phải "không tìm thấy".
         if key == "":
             raise HTTPException(status_code=400, detail="Key không được để trống")
         try:
-            return await backup.read(key)
+            return await backup.read(key, after_version, after_entry_id)
         except RuntimeError as error:
             if str(error) == "NODE_CATCHING_UP":
                 raise HTTPException(status_code=503, detail="NODE_CATCHING_UP") from error
+            if str(error) == "HISTORY_MISMATCH":
+                raise HTTPException(status_code=409, detail="HISTORY_MISMATCH") from error
             if str(error) == "FAULT_INJECTED_READ":
                 raise HTTPException(status_code=503, detail="FAULT_INJECTED_READ") from error
             raise
