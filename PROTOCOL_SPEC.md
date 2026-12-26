@@ -6,6 +6,7 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
 ### Nhật ký cập nhật v4.3
 
 - **Phản hồi đọc có thêm `node_entry_id`**, request đọc có thêm hai tham số tuỳ chọn `after_version` / `after_entry_id` (Mục 2.2). Node trả `409 HISTORY_MISMATCH` nếu giữ bản ghi khác ở version phiên đã thấy. Nhờ vậy, sau khi Primary mất đĩa và cấp lại số version, Client không nhận giá trị cũ từ Backup đã phân kỳ. Client cũ không gửi tham số thì hành vi không đổi.
+- **Backup `diverged` từ chối đọc** bằng `503 NODE_DIVERGED` (trước đây trả dữ liệu cục bộ), để phiên mới, chưa có mốc so sánh, cũng không đọc phải giá trị của lịch sử cũ.
 - **Key/value không biểu diễn được bằng JSON chuẩn** (`NaN`, `Infinity`, surrogate lẻ) bị SmartKVClient/Proxy từ chối bằng `400`, trước đây là `504`.
 
 ### Nhật ký cập nhật v4.2 (Finalized)
@@ -206,8 +207,9 @@ Bản đặc tả giao diện lập trình ứng dụng (API Contract) và giao 
 ### 3.3. Đọc dữ liệu từ Backup (`GET /api/v1/read/{key:path}`)
 * Trả về JSON giống hệt Mục 2.2 (`node_version` chỉ tính các bản ghi đã commit).
 * `CATCHING_UP`: trả **`503 Service Unavailable`** (`{"detail": "NODE_CATCHING_UP"}`).
-* `DEGRADED`: trả `200 OK` từ dữ liệu cục bộ kèm `node_version` thật. Xuất hiện sau `PRIMARY_FAILURES_BEFORE_DEGRADED` lần liên tiếp mất liên lạc với Primary (mặc định 5) hoặc khi phân kỳ (`diverged = true`): Primary báo version thấp hơn version Backup đang có lúc gửi request, hoặc giữ `entry_id` khác ở cùng version. Cờ này chỉ mất khi khởi động lại; muốn Backup lấy lại dữ liệu từ Primary thì phải xoá `DATA_DIR` của nó.
-* Mọi trạng thái trả `200` đều áp dụng kiểm tra `HISTORY_MISMATCH` của Mục 2.2; đây là lớp chặn dữ liệu cũ từ Backup `diverged` cho phiên đã thấy lịch sử mới.
+* `diverged = true`: trả **`503`** (`{"detail": "NODE_DIVERGED"}`); dữ liệu cũ vẫn nằm trong WAL và `GET /api/v1/debug/state`.
+* `DEGRADED` mà chưa phân kỳ (mất liên lạc Primary): trả `200 OK` từ dữ liệu cục bộ kèm `node_version` thật. Trạng thái `DEGRADED` xuất hiện sau `PRIMARY_FAILURES_BEFORE_DEGRADED` lần liên tiếp mất liên lạc với Primary (mặc định 5) hoặc khi phân kỳ (`diverged = true`): Primary báo version thấp hơn version Backup đang có lúc gửi request, hoặc giữ `entry_id` khác ở cùng version. Cờ này chỉ mất khi khởi động lại; muốn Backup lấy lại dữ liệu từ Primary thì phải xoá `DATA_DIR` của nó.
+* Mọi trạng thái trả `200` đều áp dụng kiểm tra `HISTORY_MISMATCH` của Mục 2.2; lớp này chặn dữ liệu cũ trong khoảng thời gian Backup chưa kịp tự phát hiện phân kỳ.
 * `ALIVE`: phục vụ đọc và nhân bản bình thường.
 
 ### 3.4. Đồng bộ định kỳ (Anti-Entropy) & Endpoint Debug
