@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import sys
 import time
+from pathlib import Path
 
 import pytest
 
 from cluster_harness import Cluster, ClusterUnavailable
+
+_SPEC = importlib.util.spec_from_file_location(
+    "backup_cluster_smart_client",
+    Path(__file__).resolve().parents[1] / "client_proxy" / "smart_client.py",
+)
+_SMART_CLIENT = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = _SMART_CLIENT
+_SPEC.loader.exec_module(_SMART_CLIENT)
+SmartKVClient = _SMART_CLIENT.SmartKVClient
 
 
 pytestmark = pytest.mark.integration
@@ -589,3 +601,26 @@ def test_t19_lost_commit_is_recovered_through_commit_entry_id(cluster):
     wait_node_version(cluster, ("primary", "backup-1", "backup-2"), after.json()["version"])
     assert read_data(cluster, "backup-1", "t19-key")["value"] == "B"
     assert "[GAP]" not in cluster.log("backup-1")
+
+
+def test_t20_read_your_writes_after_primary_lost_its_disk(cluster):
+    """Primary chạy lại trống không: phiên mới lẫn phiên cũ không được đọc giá trị cũ từ Backup."""
+    urls = cluster.url("primary"), [cluster.url("backup-1"), cluster.url("backup-2")]
+    with SmartKVClient(*urls, session_id="cu") as old, SmartKVClient(*urls, session_id="moi") as new:
+        for index in range(5):
+            old.put("k", f"cu-{index}")
+        wait_node_version(cluster, ("backup-1", "backup-2"), 5)
+        assert old.get("k", bypass_cache=True)["value"] == "cu-4"
+
+        wal = cluster.wal_path("primary")
+        cluster.stop_primary()
+        wal.unlink()
+        cluster.start_primary()
+        cluster.wait_health("primary", status="ALIVE", version=0)
+
+        for client, value in ((new, "moi-1"), (old, "moi-2")):
+            client.put("k", value, consistency="ASYNC")
+            for _ in range(3):  # đủ một vòng Round-Robin qua cả hai Backup
+                data, meta = client.get_with_meta("k", bypass_cache=True)
+                assert data["value"] == value
+                assert meta.source == "primary"
